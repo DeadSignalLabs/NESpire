@@ -1,0 +1,301 @@
+# NESpire architecture
+
+NESpire is a NES emulator, built as a libretro core, in which the PPU's
+pixel work runs on the GPU. The point is not speed (a CPU-only NES core
+already runs hundreds of times faster than real time). The point is that a
+GPU renderer knows, for every output pixel, which layer, tile and sprite it
+came from. That makes enhancements possible: HD tile replacement, higher
+internal resolution, and user-written shader effects such as sprites
+casting drop shadows on the background.
+
+Status: design draft. Sections marked **Open** are not decided yet.
+
+## Goals, in priority order
+
+1. **Accuracy first.** With all enhancements off, the GPU frame must match
+   a cycle-accurate CPU PPU pixel for pixel. Every enhancement is an
+   opt-in layer on top of a correct frame, never a replacement for it.
+2. **HD packs.** Replace tiles and sprites with higher-resolution art,
+   chosen by rules that match on tile graphics data.
+3. **Shader effects.** Per-layer effects (drop shadows, outlines, lighting,
+   parallax) written as shaders and turned on per game by the same rules.
+4. **Sprite limit and widescreen.** Draw more than 8 sprites per line, and
+   draw past the 256-pixel edge.
+
+Non-goals for now: netplay, NSF playback, Famicom Disk System, VS System.
+
+## Big picture
+
+```
+            ┌──────────────── CPU thread (emulation, deterministic) ────────────────┐
+ ROM ──▶    │  2A03 CPU (m6502.h, cycle-stepped)                                    │
+            │     │ bus, one access per CPU cycle                                   │
+            │     ▼                                                                 │
+            │  Bus ──▶ RAM, APU, controllers, mapper (PRG/CHR banking, IRQs)        │
+            │     │                                                                 │
+            │     ▼                                                                 │
+            │  Timing PPU: registers, v/t/x/w, vblank/NMI, sprite 0 hit,            │
+            │  sprite overflow, A12 edges for mappers, $2007 buffer                 │
+            │     │ appends to                                                      │
+            │     ▼                                                                 │
+            │  Frame log: per-scanline state + timestamped mid-line writes          │
+            └─────┼─────────────────────────────────────────────────────────────────┘
+                  │ end of frame: upload log, VRAM, OAM, palette, CHR pages
+                  ▼
+            ┌──────────────── GPU (Vulkan, via libretro hw render) ─────────────────┐
+            │  1. Compose pass  → G-buffer (colour + per-pixel metadata)            │
+            │  2. Rule pass     → HD tile substitution                              │
+            │  3. Effect passes → user shaders (shadows, lighting, …)               │
+            │  4. Resolve       → output image at internal resolution               │
+            └───────────────────────────────────────────────────────────────────────┘
+```
+
+A second renderer, the **reference PPU**, is a full cycle-accurate CPU
+renderer. It is the test oracle and the software fallback for frontends
+without Vulkan. Both renderers consume the same frame log, so the timing
+PPU is written once.
+
+## CPU side
+
+### CPU core
+
+The 2A03 is a 6502 with decimal mode disabled. We use floooh's `m6502.h`
+(zlib licence, vendored in `third_party/chips/`) with `bcd_disabled = true`.
+It is cycle-stepped with a pin-mask interface: each `m6502_tick()` is one
+CPU cycle and exposes one bus access. That gives us dummy reads and writes
+for free, which `$2007`, `$4016` and several mappers depend on.
+
+Validation: Tom Harte's `nes6502` SingleStepTests (per-instruction, with
+the bus activity of every cycle), then `nestest.nes`, then blargg's
+`instr_test-v5` and `cpu_timing_test`.
+
+### Master clock and scheduling
+
+NTSC: the master clock is 21.477272 MHz; the CPU runs at master/12 and the
+PPU at master/4, so 3 PPU dots per CPU cycle. PAL is master/16 and
+master/5 (3.2 dots per cycle) and is handled with a fractional
+accumulator. Dendy is out of scope until later.
+
+The main loop is CPU-driven: tick the CPU one cycle, perform its bus
+access, advance the timing PPU 3 dots, clock the APU, then let the mapper
+see the cycle (for CPU-cycle IRQ counters). This is "catch-up every
+cycle", the simplest design that is correct. If profiling shows it is too
+slow (unlikely at NES speeds), the timing PPU can be made lazy and caught
+up only on register access and at scheduled events.
+
+### Timing PPU
+
+The timing PPU emulates everything about the PPU that the CPU or the
+mapper can observe, and nothing that only affects pixels:
+
+- Registers `$2000–$2007`, the internal `v`, `t`, `x`, `w` registers, the
+  `$2007` read buffer, open-bus decay.
+- Dot and scanline counters, odd-frame skip, vblank flag, NMI timing
+  (including the race when `$2002` is read near vblank start).
+- **Sprite 0 hit.** This needs pixel data: it fires on the first dot where
+  an opaque sprite 0 pixel overlaps an opaque background pixel. The timing
+  PPU computes it cheaply by fetching only sprite 0's row and the background
+  pattern under it, not by rendering the line.
+- **Sprite overflow**, including the hardware's buggy diagonal evaluation,
+  because a few games read it.
+- **PPU address bus.** The real fetch pattern (nametable, attribute,
+  pattern low, pattern high for each tile; sprite fetches at dots 257–320)
+  drives the A12 line that MMC3-style mappers count, and the address
+  sequence that MMC2/MMC4 latch on. Fetches go through the mapper so its
+  CHR banking and latches are always current.
+
+### Frame log
+
+The GPU builds the frame later from a log, so the log must hold everything
+that affects pixels, with timing.
+
+- **Per scanline**, captured at dot 0: scroll registers (`v`, `x`), `$2000`
+  and `$2001` bits, the CHR bank mapping (8 × 1 KB page indices), the
+  nametable mapping (4 × 1 KB page indices), and the 8 sprites selected by
+  evaluation (or all of them, for the no-limit mode).
+- **Mid-line events**, as (dot, kind, value): writes to `$2001`, `$2005`,
+  `$2006`, `$2007` and palette, and CHR bank switches, that land while the
+  line is being drawn. Most games have none. Games with raster effects
+  (split scrolling mid-line, palette changes) have a handful.
+- **Memory snapshots** taken at the end of the frame: CHR pages that were
+  referenced, nametable RAM, palette RAM, OAM. If VRAM is changed while
+  rendering is on (rare, and usually a game bug), the change is logged as
+  an event instead.
+
+The pixel colour of dot *d* on line *y* is then a pure function of the
+line record plus the events before *d*. That is what lets the GPU draw
+pixels in parallel.
+
+**Open:** the exact event encoding. Early lean: a fixed 8-byte record
+`{u16 dot, u16 line, u8 kind, u8 pad, u16 value}` in a storage buffer.
+
+### Mappers
+
+Interface sketch:
+
+```cpp
+struct Mapper {
+    virtual uint8_t cpu_read(uint16_t addr) = 0;
+    virtual void    cpu_write(uint16_t addr, uint8_t v) = 0;
+    virtual void    ppu_address(uint16_t addr);   // every PPU bus access (A12, latches)
+    virtual void    cpu_cycle();                  // for cycle-counting IRQs
+    virtual ChrMap  chr_map() const = 0;          // current 8 × 1 KB CHR pages
+    virtual NtMap   nt_map() const = 0;           // current nametable pages
+    virtual bool    irq() const;
+    virtual void    serialize(Serializer&);
+};
+```
+
+First set, roughly 85–90% of the licensed library: NROM (0), MMC1 (1),
+UxROM (2), CNROM (3), MMC3 (4), AxROM (7). Headers: iNES and NES 2.0.
+Sources: the NESdev wiki first; ares (ISC) and TetaNES (MIT/Apache-2.0)
+as permissively licensed code to read.
+
+## GPU side
+
+### Vulkan and libretro
+
+The core requests `RETRO_HW_CONTEXT_VULKAN` and uses
+`retro_hw_render_interface_vulkan` to get the device and queue and to hand
+back the finished image. The core owns its own pipelines, buffers and
+images; the frontend owns presentation and post-processing shaders.
+
+Internal resolution is a multiple of 256×240 (1×, 2×, 4×, …), set by a
+core option. HD packs need it; plain mode runs at 1×.
+
+**Open:** whether the compose pass is a compute shader (one invocation per
+output pixel) or a raster pass (one quad per tile span and sprite). Lean:
+compute for pass 1, because mid-line events are easiest to apply per pixel,
+and raster for HD substitution, where tiles become textured quads.
+
+### G-buffer
+
+The compose pass writes colour plus metadata for each pixel. That
+metadata is what every later stage keys on.
+
+| Field | Bits | Meaning |
+| --- | --- | --- |
+| `layer` | 3 | backdrop, background, sprite in front of BG, sprite behind BG, and so on |
+| `palette_index` | 6 | the 6-bit NES colour before emphasis |
+| `emphasis` | 3 | `$2001` colour emphasis bits |
+| `tile_id` | 24 | interned id of the tile's 16-byte pattern (see below) |
+| `tile_xy` | 6 | pixel position inside the 8×8 tile (needed to sample HD art) |
+| `sprite_index` | 6 | OAM slot, or 63 for none |
+| `bg_under` | 1 | an opaque background pixel lies under this sprite pixel |
+| `flags` | 3 | sprite flip bits, sprite 0 |
+
+Packed as two `R32G32_UINT` attachments, or one `R32G32B32A32_UINT` with
+spare bits. **Open:** exact packing, decided once the first effects exist.
+
+Both the background pixel and the top sprite pixel are kept (or the
+background is written to a separate layer), because effects such as
+shadows need to know what was under the sprite.
+
+### Tile identity
+
+Games bank-switch CHR all the time, so a tile's address means nothing. A
+tile is identified by a hash of its 16 bytes of pattern data, plus the
+palette when a rule asks for it. This is the same idea as Mesen's HD
+packs.
+
+The CPU side interns hashes: each CHR page, when uploaded, gets a table of
+64 tile ids (a 1 KB page holds 64 tiles). The GPU reads ids from that
+table instead of hashing per pixel. Pages are hashed once per bank switch,
+not once per frame.
+
+### Rules: one system for HD packs and effects
+
+A per-game rule file says what to do with matching tiles. Both HD art and
+effects are rule actions, so HD packs and shader effects share one matcher.
+
+Sketch (format **Open**, see below):
+
+```toml
+[[rule]]
+match   = { tiles = ["8f3a…", "1c07…"], palette = 0x12, layer = "sprite" }
+hd      = { image = "hero.png", region = [0, 0, 32, 32] }
+effects = ["drop_shadow"]
+
+[[rule]]
+match   = { tiles = ["status_bar/*"] }
+effects = ["no_shadow"]          # HUD sprites must not cast shadows
+
+[effect.drop_shadow]
+shader  = "effects/drop_shadow.slang"
+params  = { offset = [2, 2], softness = 1.0, strength = 0.5 }
+```
+
+Conditions beyond tile match will be needed. Mesen's HD pack format has
+proved the need for: screen position ranges, "tile X is present nearby",
+and memory checks (RAM address equals a value) to tell game modes apart.
+These run on the CPU at frame end and become a per-frame bitmask the GPU
+reads.
+
+**Why rules matter for effects.** NES games break the "sprites are
+characters, background is scenery" assumption both ways. HUDs and cursors
+are often sprites, and big bosses are often background tiles (the Mega Man
+games). A drop shadow keyed only on `layer == sprite` would shadow the
+score display and miss the boss. The rule file fixes this per game.
+
+### Effect passes
+
+Each enabled effect is a fragment shader over the G-buffer. It reads
+colour and metadata, plus a per-effect parameter block, and writes colour.
+Effects run in a fixed order set by the rule file.
+
+Drop shadow, as the worked example:
+
+1. Build a mask of pixels whose rule includes `drop_shadow`.
+2. Sample the mask at `p - offset` (blurred if `softness > 0`).
+3. Where the shifted mask is set, and the current pixel is background
+   (not a shadow-casting sprite), darken the colour by `strength`.
+
+Other effects the G-buffer allows: outlines (edges of the sprite mask),
+normal-mapped lighting on HD tiles, glow on chosen palettes, and parallax
+by moving bands of scanlines independently.
+
+**Open:** effect shader language. Lean: GLSL compiled to SPIR-V with
+`glslang` at build time for built-in effects, and at load time for
+user effects.
+
+## Save states, rewind and run-ahead
+
+All emulation state lives on the CPU side: CPU, timing PPU, APU, mapper,
+RAM, VRAM, OAM, palette. The GPU only consumes data, so serialization never
+reads anything back from the GPU. Run-ahead and rewind work unchanged; for
+run-ahead, frames that are emulated but not shown skip the GPU passes
+entirely.
+
+## Testing
+
+- **CPU:** Tom Harte `nes6502` tests, every cycle's bus access checked.
+  Harness: `tests/cpu_harte`.
+- **PPU and system:** blargg's and others' test ROMs (`ppu_vbl_nmi`,
+  `sprite_hit_tests`, `sprite_overflow_tests`, `mmc3_test`), run headless
+  against the reference PPU.
+- **GPU equals reference:** render the same frame logs with both renderers
+  and compare pixel for pixel. A recorded set of logs from real games is
+  the regression suite.
+
+## Repository layout
+
+```
+docs/            design documents (this file)
+src/core/        CPU glue, bus, timing PPU, APU, mappers, cartridge loading
+src/render/      reference PPU, Vulkan renderer, shaders
+src/libretro/    libretro entry points
+tests/           CPU test harness, test ROM runner
+third_party/     vendored code, each with its licence
+```
+
+## Open questions
+
+- Frame-log event encoding.
+- Compute or raster for the compose pass.
+- G-buffer packing.
+- Rule file format: TOML as sketched, or Mesen HD pack compatibility so
+  existing packs work. Lean: our own format, plus an importer for Mesen
+  packs.
+- Effect shader language and how user shaders are sandboxed against bad
+  input (they only see the G-buffer, so the risk is GPU hangs, not data
+  access).
