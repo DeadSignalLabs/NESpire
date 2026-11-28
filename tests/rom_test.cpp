@@ -5,6 +5,9 @@
 //                                         text, exit 0 on pass
 //   rom_test <rom.nes> --frames N --ppm out.ppm [--buttons HEX@FRAME ...]
 //                                         run N frames and save the last one
+//   rom_test <rom.nes> --frames N --wav out.wav
+//                                         run N frames and save the audio
+//                                         (mono, 16-bit, 44100 Hz)
 //
 // blargg's test ROMs write $DE $B0 $61 to $6001-$6003, then a status byte at
 // $6000 ($80 running, $81 "press reset", below $80 the result, 0 = pass) and
@@ -50,22 +53,53 @@ std::string message(Console& nes) {
     return text;
 }
 
+bool write_wav(const std::vector<int16_t>& samples, const char* path) {
+    std::FILE* f = std::fopen(path, "wb");
+    if (!f) return false;
+    auto u32 = [&](uint32_t v) {
+        const uint8_t b[4] = {uint8_t(v), uint8_t(v >> 8), uint8_t(v >> 16), uint8_t(v >> 24)};
+        std::fwrite(b, 1, 4, f);
+    };
+    auto u16 = [&](uint16_t v) {
+        const uint8_t b[2] = {uint8_t(v), uint8_t(v >> 8)};
+        std::fwrite(b, 1, 2, f);
+    };
+    const uint32_t bytes = uint32_t(samples.size() * 2);
+    std::fwrite("RIFF", 1, 4, f);
+    u32(36 + bytes);
+    std::fwrite("WAVEfmt ", 1, 8, f);
+    u32(16);
+    u16(1);                     // PCM
+    u16(1);                     // mono
+    u32(Apu::kSampleRate);
+    u32(Apu::kSampleRate * 2);  // bytes per second
+    u16(2);                     // block align
+    u16(16);                    // bits per sample
+    std::fwrite("data", 1, 4, f);
+    u32(bytes);
+    for (int16_t s : samples) u16(uint16_t(s));
+    std::fclose(f);
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s <rom.nes> [--frames N --ppm out.ppm] [--align D]\n",
+        std::fprintf(stderr, "usage: %s <rom.nes> [--frames N [--ppm out.ppm] [--wav out.wav]] [--align D]\n",
                      argv[0]);
         return 2;
     }
     long frames = -1;
     const char* ppm = nullptr;
+    const char* wav = nullptr;
     int align = -1;
     struct Press { long frame; uint8_t buttons; };
     std::vector<Press> presses;
     for (int i = 2; i + 1 < argc; i += 2) {
         if (!std::strcmp(argv[i], "--frames")) frames = std::atol(argv[i + 1]);
         else if (!std::strcmp(argv[i], "--ppm")) ppm = argv[i + 1];
+        else if (!std::strcmp(argv[i], "--wav")) wav = argv[i + 1];
         else if (!std::strcmp(argv[i], "--align")) align = std::atoi(argv[i + 1]);
         else if (!std::strcmp(argv[i], "--buttons")) {
             // HEX@FRAME: hold these buttons from that frame on.
@@ -93,10 +127,16 @@ int main(int argc, char** argv) {
     if (align >= 0) nes.ppu_dots_before_access = align;
 
     if (frames >= 0) {
+        std::vector<int16_t> audio;
         for (long f = 0; f < frames; ++f) {
             for (const Press& p : presses)
                 if (p.frame == f) nes.set_buttons(0, p.buttons);
             nes.run_frame();
+            if (wav) nes.take_audio(audio);
+        }
+        if (wav && !write_wav(audio, wav)) {
+            std::fprintf(stderr, "cannot write %s\n", wav);
+            return 2;
         }
         if (ppm && !write_ppm(nes, ppm)) {
             std::fprintf(stderr, "cannot write %s\n", ppm);

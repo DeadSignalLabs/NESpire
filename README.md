@@ -6,7 +6,8 @@ sprites casting drop shadows. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 Status: runs NROM (mapper 0) and CNROM (mapper 3) games, drawn by the
 cycle-accurate reference PPU on the CPU and uploaded into the frontend's
-Vulkan image (or handed over as a software frame). No sound yet. The GPU
+Vulkan image (or handed over as a software frame), with sound from the
+APU (all five channels, 44100 Hz). The GPU
 renderer is the next milestone.
 
 ## Build
@@ -47,3 +48,4 @@ result on screen and are saved as `.ppm` next to the ROM. `rom_test` can
 also run any game headless and save a frame:
 `build/rom_test game.nes --frames 300 --ppm out.ppm --buttons 08@200`
 (hold Start from frame 200).
+`--wav out.wav` saves the audio of those frames (mono, 16-bit, 44100 Hz).

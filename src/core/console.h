@@ -1,13 +1,15 @@
 // The whole NES: CPU, PPU, cartridge, controllers and the CPU bus that
 // joins them. Steps one CPU cycle at a time, the PPU three dots per cycle
-// (NTSC). No APU yet: its registers read as idle and writes are dropped.
+// (NTSC), and the APU once per cycle.
 #pragma once
 
 #include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
+#include "core/apu.h"
 #include "core/cartridge.h"
 #include "core/cpu.h"
 #include "core/mapper.h"
@@ -40,6 +42,8 @@ public:
     void set_buttons(int port, uint8_t buttons) { buttons_[port & 1] = buttons; }
 
     const Ppu& ppu() const { return ppu_; }
+    // Appends the audio made since the last call (mono, int16, 44100 Hz).
+    void take_audio(std::vector<int16_t>& out) { apu_.take_samples(out); }
     Mapper* mapper() { return mapper_.get(); }
     std::array<uint8_t, 2048>& ram() { return ram_; }
     // Read without side effects (no register reads), for tests and debuggers.
@@ -53,12 +57,15 @@ public:
 private:
     void cycle();
     void oam_dma();
+    void dmc_dma();
+    void idle_cycle();
     void clock_devices(int dots);
     uint8_t read(uint16_t addr);
     void write(uint16_t addr, uint8_t v);
 
     Cpu cpu_;
     Ppu ppu_;
+    Apu apu_;
     std::unique_ptr<Mapper> mapper_;
     std::array<uint8_t, 2048> ram_{};
     uint8_t open_bus_ = 0;

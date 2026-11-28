@@ -133,6 +133,31 @@ pixels in parallel.
 **Open:** the exact event encoding. Early lean: a fixed 8-byte record
 `{u16 dot, u16 line, u8 kind, u8 pad, u16 value}` in a storage buffer.
 
+### APU
+
+`src/core/apu.*`: both pulse channels, triangle, noise, DMC and the frame
+counter, NTSC only, clocked once per CPU cycle after the bus access. The
+mixer uses the NESdev wiki's nonlinear lookup tables. Each change in the
+mixed level is added to a buffer as a band-limited step (blip-buffer
+style: a 32-tap Blackman-windowed sinc, 15 kHz cutoff, 64 sub-sample
+phases), then integrated and passed through a 90 Hz DC blocker to give
+44100 Hz int16 mono. Timers only do work when they expire and the mixer
+only runs when a channel's output may have changed, so the per-cycle cost
+is a handful of compares.
+
+Approximations, to revisit:
+
+- **DMC DMA** stalls the CPU for a flat 4 cycles (3 idle, 1 read) before
+  the next CPU cycle, or 2 cycles inside OAM DMA. The hardware waits for a
+  read cycle, takes 1-4 cycles depending on alignment, and repeats the
+  halted read (which double-reads `$2007` and `$4016`).
+- The triangle holds its sequencer at periods below 2 instead of playing
+  the ultrasonic tone.
+- No 440 Hz high-pass (the console has one); only the 90 Hz one.
+
+The APU's interrupt reaches the CPU one cycle after a `$4015` read would
+see the flag; with that, `apu_test` and `cpu_interrupts_v2` both pass.
+
 ### Mappers
 
 Interface sketch:
@@ -301,7 +326,8 @@ entirely.
 - **CPU:** Tom Harte `nes6502` tests, every cycle's bus access checked.
   Harness: `tests/cpu_harte`.
 - **PPU and system:** blargg's and others' test ROMs (`ppu_vbl_nmi`,
-  `sprite_hit_tests`, `sprite_overflow_tests`, `mmc3_test`), run headless
+  `sprite_hit_tests`, `sprite_overflow_tests`, `apu_test`,
+  `cpu_interrupts_v2`, `mmc3_test`), run headless
   against the reference PPU by `tests/rom_test` and
   `tests/run_test_roms.sh`. MMC3 tests wait for that mapper. As of
   2026-11-28 every ROM the script runs passes except for three things:
