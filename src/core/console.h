@@ -1,0 +1,75 @@
+// The whole NES: CPU, PPU, cartridge, controllers and the CPU bus that
+// joins them. Steps one CPU cycle at a time, the PPU three dots per cycle
+// (NTSC). No APU yet: its registers read as idle and writes are dropped.
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include "core/cartridge.h"
+#include "core/cpu.h"
+#include "core/mapper.h"
+#include "core/ppu.h"
+
+namespace nespire {
+
+// Controller bits, in the order the NES shifts them out.
+enum Button : uint8_t {
+    kButtonA = 0x01,
+    kButtonB = 0x02,
+    kButtonSelect = 0x04,
+    kButtonStart = 0x08,
+    kButtonUp = 0x10,
+    kButtonDown = 0x20,
+    kButtonLeft = 0x40,
+    kButtonRight = 0x80,
+};
+
+class Console {
+public:
+    // Fails (with `error` set) if the board isn't supported.
+    bool load(const Cartridge& cart, std::string& error);
+    void power();
+    void reset();   // the console's reset button
+
+    // Run until the PPU starts its next vblank.
+    void run_frame();
+
+    void set_buttons(int port, uint8_t buttons) { buttons_[port & 1] = buttons; }
+
+    const Ppu& ppu() const { return ppu_; }
+    Mapper* mapper() { return mapper_.get(); }
+    std::array<uint8_t, 2048>& ram() { return ram_; }
+    // Read without side effects (no register reads), for tests and debuggers.
+    uint8_t peek(uint16_t addr);
+    uint64_t cycles() const { return cycles_; }
+
+    // How many of each CPU cycle's 3 PPU dots run before its bus access.
+    // Decides which side wins races such as reading $2002 as vblank starts.
+    int ppu_dots_before_access = 2;
+
+private:
+    void cycle();
+    void oam_dma();
+    void clock_devices(int dots);
+    uint8_t read(uint16_t addr);
+    void write(uint16_t addr, uint8_t v);
+
+    Cpu cpu_;
+    Ppu ppu_;
+    std::unique_ptr<Mapper> mapper_;
+    std::array<uint8_t, 2048> ram_{};
+    uint8_t open_bus_ = 0;
+
+    uint8_t buttons_[2]{};
+    uint8_t shift_[2]{};
+    bool strobe_ = false;
+
+    bool dma_pending_ = false;
+    uint8_t dma_page_ = 0;
+    uint64_t cycles_ = 0;
+};
+
+}  // namespace nespire

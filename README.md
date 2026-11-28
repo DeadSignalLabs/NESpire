@@ -4,9 +4,10 @@ A NES emulator, built as a libretro core, whose PPU renders on the GPU
 through Vulkan, so that it can do HD tile packs and shader effects such as
 sprites casting drop shadows. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-Status: skeleton. The core loads and checks a ROM, gets a Vulkan context
-from the frontend and presents a placeholder frame. The CPU passes Tom
-Harte's nes6502 tests. Nothing is emulated yet.
+Status: runs NROM (mapper 0) and CNROM (mapper 3) games, drawn by the
+cycle-accurate reference PPU on the CPU and uploaded into the frontend's
+Vulkan image (or handed over as a software frame). No sound yet. The GPU
+renderer is the next milestone.
 
 ## Build
 
@@ -24,9 +25,25 @@ video driver to `vulkan`, then:
 retroarch -L build/nespire_libretro.so path/to/game.nes
 ```
 
-## CPU tests
+## Tests
+
+CPU, against Tom Harte's nes6502 tests:
 
 ```bash
 tests/fetch_harte.sh          # about 1.3 GB; or list opcodes, e.g. a9 69
 build/cpu_harte tests/data/nes6502/v1
 ```
+
+Whole system, against blargg's and others' test ROMs (from
+christopherpow/nes-test-roms):
+
+```bash
+tests/fetch_test_roms.sh
+tests/run_test_roms.sh build/rom_test tests/data/nes-test-roms
+```
+
+ROMs that report at `$6000` pass or fail by themselves; older ones show the
+result on screen and are saved as `.ppm` next to the ROM. `rom_test` can
+also run any game headless and save a frame:
+`build/rom_test game.nes --frames 300 --ppm out.ppm --buttons 08@200`
+(hold Start from frame 200).

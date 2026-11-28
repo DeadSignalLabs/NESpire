@@ -29,6 +29,10 @@ endif()
 add_library(nespire_core STATIC
   src/core/cpu.cpp
   src/core/cartridge.cpp
+  src/core/console.cpp
+  src/core/mapper.cpp
+  src/core/palette.cpp
+  src/core/ppu.cpp
 )
 target_include_directories(nespire_core PUBLIC src third_party)
 if(MSVC)
@@ -64,4 +68,12 @@ if(NESPIRE_BUILD_TESTS)
   set(NESPIRE_HARTE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/nes6502/v1"
       CACHE PATH "Folder holding Tom Harte's nes6502 JSON files")
   add_test(NAME cpu_harte COMMAND cpu_harte "${NESPIRE_HARTE_DIR}")
+
+  add_executable(rom_test tests/rom_test.cpp)
+  target_link_libraries(rom_test PRIVATE nespire_core)
+  set(NESPIRE_TEST_ROM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/nes-test-roms"
+      CACHE PATH "Checkout of christopherpow/nes-test-roms")
+  add_test(NAME test_roms
+           COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_test_roms.sh"
+                   "$<TARGET_FILE:rom_test>" "${NESPIRE_TEST_ROM_DIR}")
 endif()

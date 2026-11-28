@@ -85,6 +85,10 @@ up only on register access and at scheduled events.
 
 ### Timing PPU
 
+As built so far (`src/core/ppu.cpp`), the timing PPU and the reference PPU
+are one class: it steps every dot and also draws every pixel. Splitting
+off a pixel-free mode comes with the frame log.
+
 The timing PPU emulates everything about the PPU that the CPU or the
 mapper can observe, and nothing that only affects pixels:
 
@@ -298,7 +302,15 @@ entirely.
   Harness: `tests/cpu_harte`.
 - **PPU and system:** blargg's and others' test ROMs (`ppu_vbl_nmi`,
   `sprite_hit_tests`, `sprite_overflow_tests`, `mmc3_test`), run headless
-  against the reference PPU.
+  against the reference PPU by `tests/rom_test` and
+  `tests/run_test_roms.sh`. MMC3 tests wait for that mapper. As of
+  2026-11-28 every ROM the script runs passes except for three things:
+  - two unstable unofficial opcodes (`$AB` ATX, `$9C`/`$9E` SHY/SHX),
+    which m6502.h models differently from blargg's hardware;
+  - sprite overflow timing (`3.Timing` #5): sprites are evaluated all at
+    once at dot 257, not across dots 65–256 as the hardware does.
+  CPU and PPU are aligned so that 2 of each CPU cycle's 3 dots run before
+  its bus access; that is the setting that passes all of `ppu_vbl_nmi`.
 - **GPU equals reference:** render the same frame logs with both renderers
   and compare pixel for pixel. A recorded set of logs from real games is
   the regression suite.

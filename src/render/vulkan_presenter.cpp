@@ -1,5 +1,7 @@
 #include "render/vulkan_presenter.h"
 
+#include <cstring>
+
 namespace nespire {
 
 bool VulkanPresenter::load_functions() {
@@ -29,7 +31,12 @@ bool VulkanPresenter::load_functions() {
     NESPIRE_LOAD(dev, BeginCommandBuffer)
     NESPIRE_LOAD(dev, EndCommandBuffer)
     NESPIRE_LOAD(dev, CmdPipelineBarrier)
-    NESPIRE_LOAD(dev, CmdClearColorImage)
+    NESPIRE_LOAD(dev, CreateBuffer)
+    NESPIRE_LOAD(dev, DestroyBuffer)
+    NESPIRE_LOAD(dev, GetBufferMemoryRequirements)
+    NESPIRE_LOAD(dev, BindBufferMemory)
+    NESPIRE_LOAD(dev, MapMemory)
+    NESPIRE_LOAD(dev, CmdCopyBufferToImage)
 #undef NESPIRE_LOAD
     return true;
 }
@@ -120,12 +127,29 @@ bool VulkanPresenter::create_frame(Frame& f) {
     cmd_info.commandPool = f.pool;
     cmd_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cmd_info.commandBufferCount = 1;
-    return AllocateCommandBuffers(device, &cmd_info, &f.cmd) == VK_SUCCESS;
+    if (AllocateCommandBuffers(device, &cmd_info, &f.cmd) != VK_SUCCESS) return false;
+
+    // Host-visible staging buffer the CPU frame is copied into, mapped for good.
+    VkBufferCreateInfo buf_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    buf_info.size = VkDeviceSize(width_) * height_ * 4;
+    buf_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    buf_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (CreateBuffer(device, &buf_info, nullptr, &f.staging) != VK_SUCCESS) return false;
+    GetBufferMemoryRequirements(device, f.staging, &req);
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = find_memory_type(
+        req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (alloc.memoryTypeIndex == UINT32_MAX) return false;
+    if (AllocateMemory(device, &alloc, nullptr, &f.staging_memory) != VK_SUCCESS) return false;
+    if (BindBufferMemory(device, f.staging, f.staging_memory, 0) != VK_SUCCESS) return false;
+    return MapMemory(device, f.staging_memory, 0, VK_WHOLE_SIZE, 0, &f.staging_map) == VK_SUCCESS;
 }
 
 void VulkanPresenter::destroy_frame(Frame& f) {
     VkDevice device = vk_->device;
     if (f.pool) DestroyCommandPool(device, f.pool, nullptr);  // frees f.cmd too
+    if (f.staging) DestroyBuffer(device, f.staging, nullptr);
+    if (f.staging_memory) FreeMemory(device, f.staging_memory, nullptr);   // unmaps too
     if (f.view) DestroyImageView(device, f.view, nullptr);
     if (f.image) DestroyImage(device, f.image, nullptr);
     if (f.memory) FreeMemory(device, f.memory, nullptr);
@@ -139,12 +163,13 @@ void VulkanPresenter::shutdown() {
     vk_ = nullptr;
 }
 
-void VulkanPresenter::present(float r, float g, float b) {
+void VulkanPresenter::present(const uint32_t* rgba) {
     if (!vk_) return;
     vk_->wait_sync_index(vk_->handle);
     const uint32_t index = vk_->get_sync_index(vk_->handle);
     if (index >= frames_.size()) return;
     Frame& f = frames_[index];
+    std::memcpy(f.staging_map, rgba, size_t(width_) * height_ * 4);
 
     ResetCommandPool(vk_->device, f.pool, 0);
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -166,8 +191,10 @@ void VulkanPresenter::present(float r, float g, float b) {
     CmdPipelineBarrier(f.cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
 
-    const VkClearColorValue colour{{r, g, b, 1.0f}};
-    CmdClearColorImage(f.cmd, f.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &colour, 1, &range);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {width_, height_, 1};
+    CmdCopyBufferToImage(f.cmd, f.staging, f.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
 
     VkImageMemoryBarrier to_read = to_dst;
     to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;

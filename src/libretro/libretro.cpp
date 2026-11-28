@@ -1,9 +1,8 @@
 // libretro entry points for NESpire.
 //
-// Skeleton: loads and validates a ROM, asks the frontend for a Vulkan
-// context, and presents a cleared frame each run. Falls back to a black
-// software frame when the frontend has no Vulkan. Emulation is not wired up
-// yet.
+// Runs the console on the reference PPU and hands each frame to the
+// frontend: uploaded into a Vulkan image when the frontend gives a Vulkan
+// context, as an XRGB8888 software frame otherwise. No sound yet (silence).
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -11,6 +10,8 @@
 #include <vector>
 
 #include "core/cartridge.h"
+#include "core/console.h"
+#include "core/palette.h"
 #include "libretro/libretro.h"
 #include "libretro/libretro_vulkan.h"
 #include "render/vulkan_presenter.h"
@@ -33,7 +34,13 @@ retro_hw_render_callback hw_render{};
 bool use_vulkan = false;
 nespire::VulkanPresenter presenter;
 nespire::Cartridge cartridge;
-std::vector<uint32_t> soft_frame(kWidth * kHeight, 0xFF000000u);
+nespire::Console console;
+bool loaded = false;
+std::vector<uint32_t> frame(kWidth * kHeight, 0);
+// Colour index -> pixel, for each output: RGBA bytes for Vulkan,
+// XRGB8888 for the software path.
+uint32_t rgba_lut[64];
+uint32_t xrgb_lut[64];
 std::vector<int16_t> silence;
 double audio_carry = 0.0;
 uint64_t frame_count = 0;
@@ -73,6 +80,35 @@ bool request_vulkan() {
     return environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw_render);
 }
 
+void build_luts() {
+    const auto& pal = nespire::ntsc_palette();
+    for (int i = 0; i < 64; ++i) {
+        const nespire::Rgb c = pal[i];
+        rgba_lut[i] = 0xFF000000u | uint32_t(c.b) << 16 | uint32_t(c.g) << 8 | c.r;
+        xrgb_lut[i] = uint32_t(c.r) << 16 | uint32_t(c.g) << 8 | c.b;
+    }
+}
+
+uint8_t read_pad(unsigned port) {
+    static const struct { unsigned id; uint8_t bit; } map[] = {
+        {RETRO_DEVICE_ID_JOYPAD_A, nespire::kButtonA},
+        {RETRO_DEVICE_ID_JOYPAD_B, nespire::kButtonB},
+        {RETRO_DEVICE_ID_JOYPAD_SELECT, nespire::kButtonSelect},
+        {RETRO_DEVICE_ID_JOYPAD_START, nespire::kButtonStart},
+        {RETRO_DEVICE_ID_JOYPAD_UP, nespire::kButtonUp},
+        {RETRO_DEVICE_ID_JOYPAD_DOWN, nespire::kButtonDown},
+        {RETRO_DEVICE_ID_JOYPAD_LEFT, nespire::kButtonLeft},
+        {RETRO_DEVICE_ID_JOYPAD_RIGHT, nespire::kButtonRight},
+    };
+    uint8_t buttons = 0;
+    for (const auto& m : map)
+        if (input_state_cb(port, RETRO_DEVICE_JOYPAD, 0, m.id)) buttons |= m.bit;
+    // A real pad can't press opposite directions; some games crash if it does.
+    if ((buttons & 0x30) == 0x30) buttons &= ~0x30;
+    if ((buttons & 0xC0) == 0xC0) buttons &= ~0xC0;
+    return buttons;
+}
+
 }  // namespace
 
 extern "C" {
@@ -90,7 +126,7 @@ RETRO_API void retro_set_audio_sample_batch(retro_audio_sample_batch_t cb) { aud
 RETRO_API void retro_set_input_poll(retro_input_poll_t cb) { input_poll_cb = cb; }
 RETRO_API void retro_set_input_state(retro_input_state_t cb) { input_state_cb = cb; }
 
-RETRO_API void retro_init(void) {}
+RETRO_API void retro_init(void) { build_luts(); }
 RETRO_API void retro_deinit(void) {}
 
 RETRO_API void retro_get_system_info(retro_system_info* info) {
@@ -115,7 +151,9 @@ RETRO_API void retro_get_system_av_info(retro_system_av_info* info) {
 
 RETRO_API void retro_set_controller_port_device(unsigned, unsigned) {}
 
-RETRO_API void retro_reset(void) { frame_count = 0; }
+RETRO_API void retro_reset(void) {
+    if (loaded) console.reset();
+}
 
 RETRO_API bool retro_load_game(const retro_game_info* game) {
     if (!game || !game->data) return false;
@@ -131,6 +169,12 @@ RETRO_API bool retro_load_game(const retro_game_info* game) {
         cartridge.prg.size() / 1024, cartridge.chr.empty() ? "RAM" : "ROM",
         (cartridge.chr.empty() ? cartridge.chr_ram_size : cartridge.chr.size()) / 1024);
 
+    if (!console.load(cartridge, error)) {
+        log(RETRO_LOG_ERROR, "cannot run ROM: %s", error.c_str());
+        return false;
+    }
+    loaded = true;
+
     retro_pixel_format fmt = RETRO_PIXEL_FORMAT_XRGB8888;
     if (!environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &fmt)) {
         log(RETRO_LOG_ERROR, "frontend does not support XRGB8888");
@@ -143,22 +187,32 @@ RETRO_API bool retro_load_game(const retro_game_info* game) {
 
 RETRO_API bool retro_load_game_special(unsigned, const retro_game_info*, size_t) { return false; }
 
-RETRO_API void retro_unload_game(void) { cartridge = nespire::Cartridge{}; }
+RETRO_API void retro_unload_game(void) {
+    loaded = false;
+    console = nespire::Console{};
+    cartridge = nespire::Cartridge{};
+}
 
 RETRO_API unsigned retro_get_region(void) { return RETRO_REGION_NTSC; }
 
 RETRO_API void retro_run(void) {
     input_poll_cb();
     ++frame_count;
+    console.set_buttons(0, read_pad(0));
+    console.set_buttons(1, read_pad(1));
+    console.run_frame();
 
-    if (use_vulkan && presenter.ready()) {
-        // Slow pulse so it is obvious the core is alive.
-        const float t = float(frame_count % 120) / 120.0f;
-        const float level = t < 0.5f ? t : 1.0f - t;
-        presenter.present(0.05f, 0.05f + level * 0.3f, 0.15f);
+    // Emphasis bits (6-8) aren't applied yet.
+    const uint16_t* fb = console.ppu().framebuffer();
+    const bool vulkan = use_vulkan && presenter.ready();
+    const uint32_t* lut = vulkan ? rgba_lut : xrgb_lut;
+    for (size_t i = 0; i < frame.size(); ++i) frame[i] = lut[fb[i] & 0x3F];
+
+    if (vulkan) {
+        presenter.present(frame.data());
         video_cb(RETRO_HW_FRAME_BUFFER_VALID, kWidth, kHeight, 0);
     } else {
-        video_cb(soft_frame.data(), kWidth, kHeight, kWidth * sizeof(uint32_t));
+        video_cb(frame.data(), kWidth, kHeight, kWidth * sizeof(uint32_t));
     }
 
     // Silence, at the right rate so the frontend's audio sync stays happy.
@@ -174,7 +228,19 @@ RETRO_API bool retro_serialize(void*, size_t) { return false; }
 RETRO_API bool retro_unserialize(const void*, size_t) { return false; }
 RETRO_API void retro_cheat_reset(void) {}
 RETRO_API void retro_cheat_set(unsigned, bool, const char*) {}
-RETRO_API void* retro_get_memory_data(unsigned) { return nullptr; }
-RETRO_API size_t retro_get_memory_size(unsigned) { return 0; }
+RETRO_API void* retro_get_memory_data(unsigned id) {
+    if (!loaded) return nullptr;
+    if (id == RETRO_MEMORY_SYSTEM_RAM) return console.ram().data();
+    if (id == RETRO_MEMORY_SAVE_RAM && console.mapper()->battery() &&
+        !console.mapper()->prg_ram().empty())
+        return console.mapper()->prg_ram().data();
+    return nullptr;
+}
+RETRO_API size_t retro_get_memory_size(unsigned id) {
+    if (!loaded) return 0;
+    if (id == RETRO_MEMORY_SYSTEM_RAM) return console.ram().size();
+    if (id == RETRO_MEMORY_SAVE_RAM && console.mapper()->battery()) return console.mapper()->prg_ram().size();
+    return 0;
+}
 
 }  // extern "C"
