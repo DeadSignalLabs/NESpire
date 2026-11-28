@@ -160,6 +160,25 @@ The core requests `RETRO_HW_CONTEXT_VULKAN` and uses
 back the finished image. The core owns its own pipelines, buffers and
 images; the frontend owns presentation and post-processing shaders.
 
+**Primary frontend: Arcadia 20XX**, on x86 and Raspberry Pi 5. RetroArch
+is secondary. Arcadia's Vulkan host sets the limits the core must live
+within:
+
+- The instance is Vulkan 1.1 at most, so the core cannot rely on 1.2/1.3
+  features (no dynamic rendering, no timeline semaphores, no
+  descriptor indexing without checking for the extension).
+- Arcadia presents through GL: it copies the core's output image with
+  `vkCmdCopyImage` (GL interop on Linux, CPU readback elsewhere). The
+  output image must be RGBA or BGRA and have `TRANSFER_SRC` usage.
+- Arcadia lets a core use Vulkan only if it is on an allowlist (today only
+  Tyrquake) or `video.vulkan_cores` is set. Otherwise it refuses, and the
+  core must fall back to software rendering, which is why the reference
+  PPU doubles as the fallback.
+- The Pi 5's GPU (VideoCore VII, Mesa's v3dv driver) is far weaker than a
+  desktop GPU, and memory bandwidth is the scarce resource. Keep the
+  G-buffer compact, and keep effect passes cheap at 1× and 2× internal
+  resolution there.
+
 Internal resolution is a multiple of 256×240 (1×, 2×, 4×, …), set by a
 core option. HD packs need it; plain mode runs at 1×.
 

@@ -82,7 +82,10 @@ bool VulkanPresenter::create_frame(Frame& f) {
     image_info.arrayLayers = 1;
     image_info.samples = VK_SAMPLE_COUNT_1_BIT;
     image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
-    image_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+    // SAMPLED: RetroArch samples the image. TRANSFER_SRC: Arcadia 20XX copies
+    // it out (to GL by interop, or to a readback buffer).
+    image_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (CreateImage(device, &image_info, nullptr, &f.image) != VK_SUCCESS) return false;
