@@ -168,11 +168,18 @@ within:
   features (no dynamic rendering, no timeline semaphores, no
   descriptor indexing without checking for the extension).
 - Arcadia presents through GL: it copies the core's output image with
-  `vkCmdCopyImage` (GL interop on Linux, CPU readback elsewhere). The
-  output image must be RGBA or BGRA and have `TRANSFER_SRC` usage.
-- Arcadia lets a core use Vulkan only if it is on an allowlist (today only
-  Tyrquake) or `video.vulkan_cores` is set. Otherwise it refuses, and the
-  core must fall back to software rendering, which is why the reference
+  `vkCmdCopyImage`. The output image must be RGBA or BGRA and have
+  `TRANSFER_SRC` usage. On a desktop GPU it shares the memory with GL
+  through `GL_EXT_memory_object`. The Pi 5's GLES driver (V3D 7.1) lacks
+  that extension, so since Arcadia `e966bc4` (2026-11-28) the frame is
+  shared as a dma-buf imported as an EGLImage, with sync-file fences.
+  That needs SDL to be using EGL (KMSDRM or Wayland, as the cabinets do).
+  Under X11 with GLX it falls back to CPU readback, which copies the whole
+  output image each frame: about 15 MB/s at 1x (256x240 RGBA, 60 fps) and
+  about 235 MB/s at 4x.
+- Arcadia lets a core use Vulkan only if it is on an allowlist (Tyrquake, and
+  NESpire since Arcadia `2d85522`) or `video.vulkan_cores` is set.
+  Otherwise it refuses, and the core must fall back to software rendering, which is why the reference
   PPU doubles as the fallback.
 - The Pi 5's GPU (VideoCore VII, Mesa's v3dv driver) is far weaker than a
   desktop GPU, and memory bandwidth is the scarce resource. Keep the

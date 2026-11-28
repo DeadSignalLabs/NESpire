@@ -12,7 +12,18 @@ endif()
 
 option(NESPIRE_BUILD_TESTS "Build the test programs" ON)
 
-find_package(Vulkan REQUIRED)
+# Headers only: the core gets every Vulkan function from the frontend
+# (get_instance_proc_addr / get_device_proc_addr), so it never links
+# libvulkan. Cross sysroots often ship the headers without the library.
+find_package(Vulkan QUIET)
+if(NOT Vulkan_INCLUDE_DIR)
+  message(FATAL_ERROR "Vulkan headers not found (vulkan/vulkan.h)")
+endif()
+if(NOT TARGET Vulkan::Headers)
+  add_library(Vulkan::Headers INTERFACE IMPORTED)
+  set_target_properties(Vulkan::Headers PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${Vulkan_INCLUDE_DIR}")
+endif()
 
 # --- Emulation core (no frontend, no GPU) -----------------------------------
 add_library(nespire_core STATIC
