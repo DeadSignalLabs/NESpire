@@ -176,9 +176,10 @@ its dots 1-256, the shifters no longer follow the fetch order, so from
 that dot on the PPU draws that line's pixels itself (with the reference
 renderer's code) and stores them in the log's fallback rows; the line
 header says from which dot. The same happens if the event list fills.
-This keeps the GPU frame exact for any input. It is rare: in the test
-corpus most games need it on 0 lines per frame, and a few test ROMs on a
-handful of lines in total.
+This keeps the GPU frame exact for any input. It is rare: over 600 frames
+of each of 484 games and homebrew ROMs, 284 never needed it and 189 more
+needed it on 1-20 lines in total; a few raster-heavy ROMs need it far
+more often.
 
 Snapshots taken at the end of the frame (vblank start), for the passes
 after compose: nametable RAM, palette RAM, OAM, and the physical 1 KB CHR
@@ -386,9 +387,12 @@ entirely.
   the core option "Check GPU frames against the reference PPU" (or
   `NESPIRE_GPU_CHECK=1`) does the same comparison on the presented RGBA
   frames and logs any difference. As of 2026-11-29: 0 differing frames
-  across the test ROMs and 200+ NROM/CNROM games (600 frames each, with
-  pseudo-random input), on an RTX 3060 and on llvmpipe; and in Arcadia
-  20XX on x86. Not yet run on the Pi 5's v3dv.
+  across the test ROMs and 484 NROM/CNROM games and homebrew ROMs (600
+  frames each, with pseudo-random input) on an RTX 3060, the test ROMs on
+  llvmpipe; on the Pi 5's
+  v3dv (V3D 7.1) for the test ROMs and 6 games, at about 1.6-1.9 ms per
+  frame for upload, compose, readback and wait; and in Arcadia 20XX on
+  x86. Not yet run inside Arcadia on the Pi 5.
 
 ## Repository layout
 
