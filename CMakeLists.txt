@@ -51,7 +51,7 @@ endif()
 find_program(NESPIRE_GLSLC NAMES glslc glslangValidator
              HINTS "$ENV{VULKAN_SDK}/bin"
              DOC "glslc or glslangValidator, to compile the shaders")
-set(NESPIRE_SHADERS compose)
+set(NESPIRE_SHADERS compose compose_hd)
 set(NESPIRE_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders")
 set(NESPIRE_SHADER_OUTPUTS)
 if(NESPIRE_GLSLC)
@@ -77,6 +77,28 @@ else()
                   "src/render/shaders, which may be older than the GLSL next to it")
 endif()
 
+# --- HD packs -------------------------------------------------------------------
+# Reads Mesen-format packs (hires.txt and PNG images) and matches the tiles a
+# frame drew against them. libpng reads the images; Raspberry Pi OS ships it.
+# Found directly rather than with FindPNG, which also wants zlib's
+# development files (cross sysroots often have only the runtime library;
+# libpng's shared library pulls zlib in itself). Named by file because the
+# Pi toolchain otherwise only looks for static libraries.
+find_path(NESPIRE_PNG_INCLUDE png.h PATH_SUFFIXES libpng16)
+find_library(NESPIRE_PNG_LIBRARY NAMES libpng16.so png16 png
+             PATH_SUFFIXES "${CMAKE_SYSTEM_PROCESSOR}-linux-gnu")
+if(NOT NESPIRE_PNG_INCLUDE OR NOT NESPIRE_PNG_LIBRARY)
+  message(FATAL_ERROR "libpng not found (Debian/Ubuntu: apt install libpng-dev)")
+endif()
+add_library(nespire_png INTERFACE)
+target_include_directories(nespire_png INTERFACE "${NESPIRE_PNG_INCLUDE}")
+target_link_libraries(nespire_png INTERFACE "${NESPIRE_PNG_LIBRARY}")
+add_library(nespire_hd STATIC src/hd/hd_pack.cpp)
+target_link_libraries(nespire_hd PUBLIC nespire_core nespire_png)
+if(NOT MSVC)
+  target_compile_options(nespire_hd PRIVATE -Wall -Wextra)
+endif()
+
 # CPU compose of a frame log (tests) and the GPU compose pass.
 add_library(nespire_render STATIC
   src/render/log_compose.cpp
@@ -84,7 +106,7 @@ add_library(nespire_render STATIC
   ${NESPIRE_SHADER_OUTPUTS}
 )
 target_include_directories(nespire_render PRIVATE "${NESPIRE_SHADER_INCLUDE}")
-target_link_libraries(nespire_render PUBLIC nespire_core Vulkan::Headers)
+target_link_libraries(nespire_render PUBLIC nespire_core nespire_hd Vulkan::Headers)
 target_compile_definitions(nespire_render PUBLIC VK_NO_PROTOTYPES)
 if(NOT MSVC)
   target_compile_options(nespire_render PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
@@ -136,4 +158,11 @@ if(NESPIRE_BUILD_TESTS)
   endif()
   add_test(NAME gpu_compare
            COMMAND gpu_compare --frames 300 --dir "${NESPIRE_TEST_ROM_DIR}")
+
+  # Makes HD packs from a ROM and checks the compose pass draws them right.
+  add_executable(hd_pack_test tests/hd_pack_test.cpp)
+  target_link_libraries(hd_pack_test PRIVATE nespire_render nespire_png ${CMAKE_DL_LIBS})
+  if(NOT MSVC)
+    target_compile_options(hd_pack_test PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+  endif()
 endif()

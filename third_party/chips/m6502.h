@@ -2185,7 +2185,7 @@ uint64_t m6502_tick(m6502_t* c, uint64_t pins) {
         case (0x9C<<3)|0: _SA(c->PC++);break;
         case (0x9C<<3)|1: _SA(c->PC++);c->AD=_GD();break;
         case (0x9C<<3)|2: c->AD|=_GD()<<8;_SA((c->AD&0xFF00)|((c->AD+c->X)&0xFF));break;
-        case (0x9C<<3)|3: _SA(c->AD+c->X);_SD(c->Y&(uint8_t)((_GA()>>8)+1));_WR();break;
+        case (0x9C<<3)|3: {uint8_t v=c->Y&(uint8_t)((c->AD>>8)+1);uint16_t a=c->AD+c->X;if((a^c->AD)&0xFF00)a=(a&0xFF)|(v<<8);_SA(a);_SD(v);_WR();}break;
         case (0x9C<<3)|4: _FETCH();break;
         case (0x9C<<3)|5: assert(false);break;
         case (0x9C<<3)|6: assert(false);break;
@@ -2203,7 +2203,7 @@ uint64_t m6502_tick(m6502_t* c, uint64_t pins) {
         case (0x9E<<3)|0: _SA(c->PC++);break;
         case (0x9E<<3)|1: _SA(c->PC++);c->AD=_GD();break;
         case (0x9E<<3)|2: c->AD|=_GD()<<8;_SA((c->AD&0xFF00)|((c->AD+c->Y)&0xFF));break;
-        case (0x9E<<3)|3: _SA(c->AD+c->Y);_SD(c->X&(uint8_t)((_GA()>>8)+1));_WR();break;
+        case (0x9E<<3)|3: {uint8_t v=c->X&(uint8_t)((c->AD>>8)+1);uint16_t a=c->AD+c->Y;if((a^c->AD)&0xFF00)a=(a&0xFF)|(v<<8);_SA(a);_SD(v);_WR();}break;
         case (0x9E<<3)|4: _FETCH();break;
         case (0x9E<<3)|5: assert(false);break;
         case (0x9E<<3)|6: assert(false);break;
@@ -2318,7 +2318,7 @@ uint64_t m6502_tick(m6502_t* c, uint64_t pins) {
         case (0xAA<<3)|7: assert(false);break;
     /* LXA # (undoc) */
         case (0xAB<<3)|0: _SA(c->PC++);break;
-        case (0xAB<<3)|1: c->A=c->X=(c->A|0xEE)&_GD();_NZ(c->A);_FETCH();break;
+        case (0xAB<<3)|1: c->A=c->X=(c->A|0xFF)&_GD();_NZ(c->A);_FETCH();break;
         case (0xAB<<3)|2: assert(false);break;
         case (0xAB<<3)|3: assert(false);break;
         case (0xAB<<3)|4: assert(false);break;

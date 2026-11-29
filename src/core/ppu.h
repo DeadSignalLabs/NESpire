@@ -80,6 +80,7 @@ private:
     void increment_x();
     void increment_y();
     void evaluate_sprites();
+    int overflow_scan_dot() const;
     void fetch_sprite(int slot);
     void draw_pixel();
     void check_sprite0();
@@ -100,6 +101,7 @@ private:
     // Registers.
     uint8_t ctrl_ = 0, mask_ = 0;
     bool vblank_ = false, sprite0_hit_ = false, overflow_ = false;
+    int overflow_dot_ = -1;   // dot this line's evaluation sets overflow, or -1
     uint8_t oam_addr_ = 0;
     uint16_t v_ = 0, t_ = 0;
     uint8_t fine_x_ = 0;

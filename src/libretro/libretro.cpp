@@ -5,6 +5,10 @@
 // the reference PPU, per the Renderer option), as an XRGB8888 software
 // frame from the reference PPU otherwise. Sound is the APU's
 // mono output, duplicated to both channels.
+//
+// HD packs (Mesen's format, src/hd/hd_pack.h) are looked for at load time
+// in <system>/HdPacks/<ROM name>/, or at NESPIRE_HD_PACK. With one, the
+// output is the pack's scale times 256x240.
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +19,7 @@
 #include "core/cartridge.h"
 #include "core/console.h"
 #include "core/palette.h"
+#include "hd/hd_pack.h"
 #include "libretro/libretro.h"
 #include "libretro/libretro_vulkan.h"
 #include "render/vulkan_presenter.h"
@@ -53,6 +58,13 @@ bool want_gpu = true;     // draw with the GPU compose pass when Vulkan allows
 bool gpu_check = false;   // also draw on the CPU and compare (debugging)
 uint64_t check_reported = 0;   // mismatches already logged
 uint64_t check_logged = 0;     // frame count at the last summary
+// HD pack, chosen at load time (the output size can't change after that).
+bool want_hd = true;
+bool hd_loaded = false;
+nespire::HdPack hd_pack;
+nespire::HdMatcher hd_matcher;
+std::vector<uint32_t> hd_refs;
+uint64_t hd_logged = 0;
 std::vector<int16_t> audio_mono;
 std::vector<int16_t> audio_stereo;
 uint64_t frame_count = 0;
@@ -75,7 +87,8 @@ void context_reset() {
         return;
     }
     auto* vk = reinterpret_cast<const retro_hw_render_interface_vulkan*>(iface);
-    if (!presenter.init(vk, kWidth, kHeight)) {
+    if (!presenter.init(vk, hd_loaded ? uint32_t(hd_pack.scale()) : 1u,
+                        hd_loaded ? &hd_pack : nullptr)) {
         log(RETRO_LOG_ERROR, "could not set up the Vulkan presenter");
         return;
     }
@@ -110,6 +123,9 @@ void read_options() {
     retro_variable var{"nespire_renderer", nullptr};
     if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
         want_gpu = std::strcmp(var.value, "Reference (CPU)") != 0;
+    var = {"nespire_hd_packs", nullptr};
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+        want_hd = std::strcmp(var.value, "disabled") != 0;
     var = {"nespire_gpu_check", nullptr};
     if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
         gpu_check = std::strcmp(var.value, "enabled") == 0;
@@ -117,6 +133,7 @@ void read_options() {
     // NESPIRE_RENDERER=gpu|reference, NESPIRE_GPU_CHECK=0|1.
     if (const char* env = std::getenv("NESPIRE_GPU_CHECK")) gpu_check = env[0] == '1';
     if (const char* env = std::getenv("NESPIRE_RENDERER")) want_gpu = std::strcmp(env, "reference") != 0;
+    if (const char* env = std::getenv("NESPIRE_HD")) want_hd = env[0] != '0';
 }
 
 void report_check() {
@@ -135,6 +152,17 @@ void present_frame() {
 
     if (vulkan && ppu.frame_log_on() && frame_log.complete) {
         const uint32_t* expected = nullptr;
+        if (hd_loaded) {
+            hd_matcher.build(hd_pack, frame_log, console.mapper()->chr(), hd_refs);
+            if (frame_count - hd_logged >= 600 || hd_logged == 0) {
+                log(RETRO_LOG_DEBUG, "HD pack: %d of %d tiles drawn with HD art this frame",
+                    hd_matcher.matched(), hd_matcher.looked_up());
+                hd_logged = frame_count;
+            }
+            presenter.present_log(frame_log, nullptr, &hd_refs);
+            video_cb(RETRO_HW_FRAME_BUFFER_VALID, presenter.width(), presenter.height(), 0);
+            return;
+        }
         if (gpu_check && ppu.frame_drawn()) {
             for (size_t i = 0; i < frame.size(); ++i) frame[i] = rgba_lut[fb[i] & 0x3F];
             expected = frame.data();
@@ -162,7 +190,7 @@ void present_frame() {
     for (size_t i = 0; i < frame.size(); ++i) frame[i] = lut[fb[i] & 0x3F];
     if (vulkan) {
         presenter.present(frame.data());
-        video_cb(RETRO_HW_FRAME_BUFFER_VALID, kWidth, kHeight, 0);
+        video_cb(RETRO_HW_FRAME_BUFFER_VALID, presenter.width(), presenter.height(), 0);
     } else {
         video_cb(frame.data(), kWidth, kHeight, kWidth * sizeof(uint32_t));
     }
@@ -177,6 +205,39 @@ void choose_ppu_outputs() {
     const bool was_logging = ppu.frame_log_on();
     ppu.set_frame_log(gpu);
     ppu.set_draw_pixels(!gpu || gpu_check || !was_logging);
+}
+
+// Finds and loads the game's HD pack, if HD packs are on and there is one.
+void load_hd_pack(const char* rom_path) {
+    hd_loaded = false;
+    hd_pack = nespire::HdPack{};
+    if (!want_hd || !use_vulkan) return;
+    std::string path;
+    if (const char* env = std::getenv("NESPIRE_HD_PACK")) {
+        path = env;
+    } else {
+        const char* system = nullptr;
+        if (!rom_path || !environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &system) || !system) return;
+        std::string name = rom_path;
+        const size_t slash = name.find_last_of("/\\");
+        if (slash != std::string::npos) name = name.substr(slash + 1);
+        const size_t dot = name.find_last_of('.');
+        if (dot != std::string::npos) name = name.substr(0, dot);
+        path = std::string(system) + "/HdPacks/" + name;
+    }
+    std::string error;
+    if (!hd_pack.load(path, error)) {
+        // No pack is the normal case; only say why when one was named.
+        if (std::getenv("NESPIRE_HD_PACK")) log(RETRO_LOG_WARN, "HD pack not loaded: %s", error.c_str());
+        else log(RETRO_LOG_DEBUG, "no HD pack at %s (%s)", path.c_str(), error.c_str());
+        hd_pack = nespire::HdPack{};
+        return;
+    }
+    const auto& st = hd_pack.stats();
+    log(RETRO_LOG_INFO, "HD pack %s: scale %d, %d tiles (%u distinct art tiles), %d lines skipped, %d bad",
+        hd_pack.folder().c_str(), hd_pack.scale(), st.tiles, hd_pack.atlas_tiles(), st.skipped,
+        st.bad_lines);
+    hd_loaded = true;
 }
 
 uint8_t read_pad(unsigned port) {
@@ -209,6 +270,7 @@ RETRO_API void retro_set_environment(retro_environment_t cb) {
     environ_cb = cb;
     static const retro_variable vars[] = {
         {"nespire_renderer", "Renderer; GPU|Reference (CPU)"},
+        {"nespire_hd_packs", "HD packs (applies when a game is loaded); enabled|disabled"},
         {"nespire_gpu_check", "Check GPU frames against the reference PPU (debug, slower); disabled|enabled"},
         {nullptr, nullptr},
     };
@@ -236,10 +298,11 @@ RETRO_API void retro_get_system_info(retro_system_info* info) {
 
 RETRO_API void retro_get_system_av_info(retro_system_av_info* info) {
     std::memset(info, 0, sizeof(*info));
-    info->geometry.base_width = kWidth;
-    info->geometry.base_height = kHeight;
-    info->geometry.max_width = kWidth;   // raised once internal resolution exists
-    info->geometry.max_height = kHeight;
+    const unsigned scale = hd_loaded ? unsigned(hd_pack.scale()) : 1u;
+    info->geometry.base_width = kWidth * scale;
+    info->geometry.base_height = kHeight * scale;
+    info->geometry.max_width = kWidth * scale;
+    info->geometry.max_height = kHeight * scale;
     info->geometry.aspect_ratio = 4.0f / 3.0f;
     info->timing.fps = kFps;
     info->timing.sample_rate = kSampleRate;
@@ -280,6 +343,7 @@ RETRO_API bool retro_load_game(const retro_game_info* game) {
     if (!use_vulkan) log(RETRO_LOG_WARN, "no Vulkan context; using the software fallback");
     read_options();
     check_reported = check_logged = 0;
+    load_hd_pack(game->path);
     return true;
 }
 
@@ -288,6 +352,8 @@ RETRO_API bool retro_load_game_special(unsigned, const retro_game_info*, size_t)
 RETRO_API void retro_unload_game(void) {
     if (gpu_check && presenter.check_stats().frames) report_check();
     loaded = false;
+    hd_loaded = false;
+    hd_pack = nespire::HdPack{};
     console = nespire::Console{};
     cartridge = nespire::Cartridge{};
 }

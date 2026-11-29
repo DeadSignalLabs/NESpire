@@ -306,19 +306,38 @@ void Ppu::evaluate_sprites() {
         next_.x[i] = s[3];
         if (n == 0) next_.has_zero = true;
     }
-    // With 8 found, the hardware keeps scanning for an overflow but steps the
-    // byte index along with the sprite index (a bug), so it compares tile,
-    // attribute and X bytes as if they were Y. Games that read the flag
-    // depend on these false positives and negatives.
-    int m = 0;
-    while (n < 64) {
-        if (in_range(oam_[n * 4 + m])) {
-            overflow_ = true;
-            break;
+}
+
+// When this line's sprite evaluation sets the overflow flag, or -1.
+//
+// Evaluation runs over dots 65-256, reading OAM on odd dots and writing
+// secondary OAM on even ones: a sprite out of range costs one read (2
+// dots), one in range four (8 dots). With 8 found, the hardware keeps
+// scanning but steps the byte index along with the sprite index (a bug), so
+// it compares tile, attribute and X bytes as if they were Y. Games that
+// read the flag depend on these false positives and negatives, and on when
+// in the line the flag goes up.
+int Ppu::overflow_scan_dot() const {
+    const int height = (ctrl_ & 0x20) ? 16 : 8;
+    auto in_range = [&](uint8_t y) {
+        const int row = scanline_ - y;
+        return row >= 0 && row < height;
+    };
+    int reads = 0, found = 0, n = 0;
+    for (; n < 64 && found < 8; ++n) {
+        ++reads;
+        if (in_range(oam_[n * 4])) {
+            ++found;
+            reads += 3;
         }
-        ++n;
-        m = (m + 1) & 3;
     }
+    int m = 0;
+    for (; n < 64; ++n, m = (m + 1) & 3) {
+        const int dot = 65 + 2 * reads++;
+        if (dot > 256) return -1;
+        if (in_range(oam_[n * 4 + m])) return dot;
+    }
+    return -1;
 }
 
 void Ppu::fetch_sprite(int slot) {
@@ -567,6 +586,9 @@ void Ppu::step() {
                 at_hi_ <<= 1;
             }
             if (fetch_range) fetch_background();
+            if (visible && dot_ == 65) overflow_dot_ = overflow_scan_dot();
+            if (dot_ == overflow_dot_) overflow_ = true;
+            if (dot_ == 256) overflow_dot_ = -1;
             if (dot_ == 256) increment_y();
             if (dot_ == 257) {
                 load_background_shifters();
@@ -601,6 +623,7 @@ void Ppu::step() {
     }
     if (prerender && dot_ == 1) {
         vblank_ = sprite0_hit_ = overflow_ = false;
+        overflow_dot_ = -1;
     }
 
     // Odd frames skip the last dot of the pre-render line while rendering.

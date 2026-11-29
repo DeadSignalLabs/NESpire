@@ -15,6 +15,8 @@
 
 #include "core/frame_log.h"
 
+namespace nespire { class HdPack; }
+
 namespace nespire {
 
 class GpuCompose {
@@ -29,8 +31,11 @@ public:
 
     // One slot per output image. Each slot has its own log buffer, so a
     // slot may be recorded again once the GPU is done with its last use.
-    // The images must be R8G8B8A8_UNORM with STORAGE usage.
-    bool init(const Device& dev, const std::vector<VkImageView>& targets);
+    // The images must be R8G8B8A8_UNORM with STORAGE usage, 256*scale by
+    // 240*scale. With `hd`, its art is copied to the GPU once, here, and
+    // `scale` must be the pack's.
+    bool init(const Device& dev, const std::vector<VkImageView>& targets, uint32_t scale = 1,
+              const HdPack* hd = nullptr);
     void shutdown();
     bool ready() const { return pipeline_ != VK_NULL_HANDLE; }
 
@@ -40,8 +45,11 @@ public:
 
     // Copies `log` into the slot's buffer and records the dispatch. The
     // target image must be in VK_IMAGE_LAYOUT_GENERAL; the caller adds the
-    // barriers around it.
-    void record(VkCommandBuffer cmd, uint32_t slot, const FrameLog& log);
+    // barriers around it. `hd_refs` (HdMatcher::build) draws tiles with the
+    // HD pack given to init(); null draws them all as NES pixels.
+    void record(VkCommandBuffer cmd, uint32_t slot, const FrameLog& log,
+                const std::vector<uint32_t>* hd_refs = nullptr);
+    uint32_t scale() const { return scale_; }
 
     // Bytes copied into the slot buffer by the last record(), for tuning.
     size_t last_upload_bytes() const { return last_upload_; }
@@ -66,13 +74,19 @@ private:
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     std::vector<uint32_t> lut_;
     size_t last_upload_ = 0;
+    uint32_t scale_ = 1;
+    // The HD pack's entries and atlas (a 1-word placeholder without one).
+    VkBuffer hd_buffer_ = VK_NULL_HANDLE;
+    VkDeviceMemory hd_memory_ = VK_NULL_HANDLE;
+    uint32_t hd_atlas_ = 0;
+    bool hd_ = false;
 
     PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties = nullptr;
     // Device-level functions.
 #define NESPIRE_VK_FUNCTIONS(X)                                                    \
     X(CreateBuffer) X(DestroyBuffer)                                               \
     X(GetBufferMemoryRequirements) X(AllocateMemory) X(FreeMemory)                 \
-    X(BindBufferMemory) X(MapMemory) X(CreateShaderModule) X(DestroyShaderModule)  \
+    X(BindBufferMemory) X(MapMemory) X(UnmapMemory) X(CreateShaderModule) X(DestroyShaderModule)  \
     X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout)                     \
     X(CreatePipelineLayout) X(DestroyPipelineLayout) X(CreateComputePipelines)     \
     X(DestroyPipeline) X(CreateDescriptorPool) X(DestroyDescriptorPool)            \

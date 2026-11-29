@@ -52,12 +52,13 @@ uint32_t VulkanPresenter::find_memory_type(uint32_t type_bits, VkMemoryPropertyF
     return UINT32_MAX;
 }
 
-bool VulkanPresenter::init(const retro_hw_render_interface_vulkan* vk, uint32_t width,
-                           uint32_t height) {
+bool VulkanPresenter::init(const retro_hw_render_interface_vulkan* vk, uint32_t scale,
+                           const HdPack* hd) {
     if (!vk || vk->interface_version != RETRO_HW_RENDER_INTERFACE_VULKAN_VERSION) return false;
     vk_ = vk;
-    width_ = width;
-    height_ = height;
+    scale_ = scale < 1 ? 1 : scale;
+    width_ = FrameLog::kWidth * scale_;
+    height_ = FrameLog::kLines * scale_;
     if (!load_functions()) {
         vk_ = nullptr;
         return false;
@@ -82,7 +83,7 @@ bool VulkanPresenter::init(const retro_hw_render_interface_vulkan* vk, uint32_t 
     // reference PPU and present().
     GpuCompose::Device dev{vk_->instance, vk_->gpu, vk_->device, vk_->get_instance_proc_addr,
                            vk_->get_device_proc_addr};
-    if (!compose_.init(dev, views)) compose_.shutdown();
+    if (!compose_.init(dev, views, scale_, hd)) compose_.shutdown();
     stats_ = CheckStats{};
     return true;
 }
@@ -260,7 +261,18 @@ void VulkanPresenter::present(const uint32_t* rgba) {
     Frame* fp = begin_frame();
     if (!fp) return;
     Frame& f = *fp;
-    std::memcpy(f.staging_map, rgba, size_t(width_) * height_ * 4);
+    if (scale_ == 1) {
+        std::memcpy(f.staging_map, rgba, size_t(width_) * height_ * 4);
+    } else {
+        // The reference PPU draws 256x240; repeat each pixel to fill the
+        // larger image an HD pack needs.
+        auto* dst = static_cast<uint32_t*>(f.staging_map);
+        for (uint32_t y = 0; y < height_; ++y) {
+            const uint32_t* src = rgba + size_t(y / scale_) * FrameLog::kWidth;
+            uint32_t* row = dst + size_t(y) * width_;
+            for (uint32_t x = 0; x < width_; ++x) row[x] = src[x / scale_];
+        }
+    }
 
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
@@ -292,7 +304,8 @@ void VulkanPresenter::present(const uint32_t* rgba) {
     end_frame(f);
 }
 
-void VulkanPresenter::present_log(const FrameLog& log, const uint32_t* expected) {
+void VulkanPresenter::present_log(const FrameLog& log, const uint32_t* expected,
+                                  const std::vector<uint32_t>* hd_refs) {
     if (!compose_.ready()) return;
     Frame* fp = begin_frame();
     if (!fp) return;
@@ -312,7 +325,7 @@ void VulkanPresenter::present_log(const FrameLog& log, const uint32_t* expected)
     CmdPipelineBarrier(f.cmd, kFrontendStages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0,
                        nullptr, 1, &b);
 
-    compose_.record(f.cmd, uint32_t(&f - frames_.data()), log);
+    compose_.record(f.cmd, uint32_t(&f - frames_.data()), log, hd_refs);
 
     VkPipelineStageFlags src_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;

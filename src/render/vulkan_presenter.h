@@ -26,7 +26,10 @@ namespace nespire {
 class VulkanPresenter {
 public:
     // Called from context_reset. Returns false if the interface is unusable.
-    bool init(const retro_hw_render_interface_vulkan* vk, uint32_t width, uint32_t height);
+    // The output is 256*scale by 240*scale; `hd` (whose scale it must be)
+    // is the HD pack the compose pass draws with, if any.
+    bool init(const retro_hw_render_interface_vulkan* vk, uint32_t scale = 1,
+              const HdPack* hd = nullptr);
     // Called from context_destroy.
     void shutdown();
     bool ready() const { return vk_ != nullptr; }
@@ -39,14 +42,18 @@ public:
 
     // Record and hand over one frame. Call from retro_run, then call the
     // video callback with RETRO_HW_FRAME_BUFFER_VALID.
-    // `rgba` is width*height pixels, bytes R, G, B, A.
+    // `rgba` is 256x240 pixels, bytes R, G, B, A, repeated to fill the
+    // output at larger scales.
     void present(const uint32_t* rgba);
 
     // Draw the frame from `log` on the GPU and hand it over. With
     // `expected` (the reference PPU's frame, as for present()), the result
     // is also read back and compared with it once the GPU is done, which
     // costs a copy and a readback per frame: a debugging aid.
-    void present_log(const FrameLog& log, const uint32_t* expected);
+    // `expected` is width() x height(). `hd_refs` (HdMatcher::build) draws
+    // tiles with the HD pack given to init().
+    void present_log(const FrameLog& log, const uint32_t* expected,
+                     const std::vector<uint32_t>* hd_refs = nullptr);
 
     struct CheckStats {
         uint64_t frames = 0;       // frames compared
@@ -92,7 +99,7 @@ private:
     bool create_readback(Frame& f);
 
     const retro_hw_render_interface_vulkan* vk_ = nullptr;
-    uint32_t width_ = 0, height_ = 0;
+    uint32_t width_ = 0, height_ = 0, scale_ = 1;
     std::vector<Frame> frames_;
     GpuCompose compose_;
     CheckStats stats_;

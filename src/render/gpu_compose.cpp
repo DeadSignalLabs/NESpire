@@ -3,13 +3,19 @@
 #include <algorithm>
 #include <cstring>
 
+#include "hd/hd_pack.h"
+
 namespace nespire {
 
 namespace {
 
-// SPIR-V for shaders/compose.comp, compiled at build time (CMakeLists.txt).
+// SPIR-V for shaders/compose.comp (plain 1x) and compose_hd.comp (HD packs
+// and larger scales), compiled at build time (CMakeLists.txt).
 const uint32_t kComposeSpv[] = {
 #include "compose.spv.inc"
+};
+const uint32_t kComposeHdSpv[] = {
+#include "compose_hd.spv.inc"
 };
 
 // Where each part of the log goes in a slot buffer, in words.
@@ -19,11 +25,14 @@ constexpr uint32_t kLinesAt = kLutAt + kLutWords;
 constexpr uint32_t kEventsAt = kLinesAt + FrameLog::kLines * FrameLog::kLineWords;
 constexpr uint32_t kPalettesAt = kEventsAt + FrameLog::kMaxEvents;
 constexpr uint32_t kFallbackAt = kPalettesAt + FrameLog::kLines * FrameLog::kPaletteWords;
-constexpr uint32_t kBufferWords = kFallbackAt + FrameLog::kLines * FrameLog::kFallbackWords;
+constexpr uint32_t kHdRefsAt = kFallbackAt + FrameLog::kLines * FrameLog::kFallbackWords;
+constexpr uint32_t kBufferWords = kHdRefsAt + FrameLog::kLines * HdMatcher::kLineRefs;
+constexpr uint32_t kNone = 0xFFFFFFFFu;
 
 struct Sections {
-    uint32_t lut, lines, events, palettes, fallback;
+    uint32_t lut, lines, events, palettes, fallback, hd_refs, scale, hd_atlas;
 };
+static_assert(HdMatcher::kLineRefs == 41, "update compose.comp");
 
 // compose.comp repeats these.
 static_assert(FrameLog::kLineWords == 86, "update compose.comp");
@@ -54,23 +63,28 @@ uint32_t GpuCompose::find_memory_type(uint32_t bits, VkMemoryPropertyFlags flags
     return UINT32_MAX;
 }
 
-bool GpuCompose::init(const Device& dev, const std::vector<VkImageView>& targets) {
+bool GpuCompose::init(const Device& dev, const std::vector<VkImageView>& targets, uint32_t scale,
+                      const HdPack* hd) {
     dev_ = dev;
+    scale_ = std::max(1u, scale);
+    hd_ = hd != nullptr;
     if (!dev_.get_instance_proc_addr || !dev_.get_device_proc_addr || !load_functions()) return false;
     VkDevice device = dev_.device;
     if (lut_.empty()) lut_.assign(kLutWords, 0xFF000000u);
 
     VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    module_info.codeSize = sizeof(kComposeSpv);
-    module_info.pCode = kComposeSpv;
+    const bool hd_shader = hd_ || scale_ > 1;
+    module_info.codeSize = hd_shader ? sizeof(kComposeHdSpv) : sizeof(kComposeSpv);
+    module_info.pCode = hd_shader ? kComposeHdSpv : kComposeSpv;
     if (CreateShaderModule(device, &module_info, nullptr, &shader_) != VK_SUCCESS) return shutdown(), false;
 
-    const VkDescriptorSetLayoutBinding bindings[2] = {
+    const VkDescriptorSetLayoutBinding bindings[3] = {
         {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo set_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    set_info.bindingCount = 2;
+    set_info.bindingCount = 3;
     set_info.pBindings = bindings;
     if (CreateDescriptorSetLayout(device, &set_info, nullptr, &set_layout_) != VK_SUCCESS)
         return shutdown(), false;
@@ -95,9 +109,41 @@ bool GpuCompose::init(const Device& dev, const std::vector<VkImageView>& targets
         return shutdown(), false;
     }
 
+    // The HD pack, written once. Host-visible so it can be filled without
+    // a staging copy; device-local too where that exists.
+    {
+        const std::vector<uint32_t> placeholder(1, 0);
+        const std::vector<uint32_t>& words = hd ? hd->gpu_words() : placeholder;
+        hd_atlas_ = hd ? hd->entry_count() : 0;
+        VkBufferCreateInfo buf_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        buf_info.size = VkDeviceSize(words.size()) * 4;
+        buf_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        buf_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (CreateBuffer(device, &buf_info, nullptr, &hd_buffer_) != VK_SUCCESS) return shutdown(), false;
+        VkMemoryRequirements req;
+        GetBufferMemoryRequirements(device, hd_buffer_, &req);
+        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        alloc.allocationSize = req.size;
+        alloc.memoryTypeIndex = find_memory_type(
+            req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (alloc.memoryTypeIndex == UINT32_MAX || AllocateMemory(device, &alloc, nullptr, &hd_memory_) != VK_SUCCESS) {
+            hd_memory_ = VK_NULL_HANDLE;
+            alloc.memoryTypeIndex = find_memory_type(
+                req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            if (alloc.memoryTypeIndex == UINT32_MAX) return shutdown(), false;
+            if (AllocateMemory(device, &alloc, nullptr, &hd_memory_) != VK_SUCCESS) return shutdown(), false;
+        }
+        if (BindBufferMemory(device, hd_buffer_, hd_memory_, 0) != VK_SUCCESS) return shutdown(), false;
+        void* map = nullptr;
+        if (MapMemory(device, hd_memory_, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS) return shutdown(), false;
+        std::memcpy(map, words.data(), words.size() * 4);
+        UnmapMemory(device, hd_memory_);
+    }
+
     const uint32_t n = uint32_t(targets.size());
     const VkDescriptorPoolSize sizes[2] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, n},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * n},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, n},
     };
     VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -145,7 +191,8 @@ bool GpuCompose::init(const Device& dev, const std::vector<VkImageView>& targets
 
         const VkDescriptorBufferInfo buffer_desc{s.buffer, 0, VK_WHOLE_SIZE};
         const VkDescriptorImageInfo image_desc{VK_NULL_HANDLE, targets[i], VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet writes[2]{};
+        const VkDescriptorBufferInfo hd_desc{hd_buffer_, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet writes[3]{};
         writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[0].dstSet = s.set;
         writes[0].dstBinding = 0;
@@ -157,7 +204,10 @@ bool GpuCompose::init(const Device& dev, const std::vector<VkImageView>& targets
         writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         writes[1].pBufferInfo = nullptr;
         writes[1].pImageInfo = &image_desc;
-        UpdateDescriptorSets(device, 2, writes, 0, nullptr);
+        writes[2] = writes[0];
+        writes[2].dstBinding = 2;
+        writes[2].pBufferInfo = &hd_desc;
+        UpdateDescriptorSets(device, 3, writes, 0, nullptr);
     }
     return true;
 }
@@ -173,6 +223,10 @@ void GpuCompose::shutdown() {
         if (s.memory) FreeMemory(device, s.memory, nullptr);
     }
     slots_.clear();
+    if (hd_buffer_) DestroyBuffer(device, hd_buffer_, nullptr);
+    if (hd_memory_) FreeMemory(device, hd_memory_, nullptr);
+    hd_buffer_ = VK_NULL_HANDLE;
+    hd_memory_ = VK_NULL_HANDLE;
     if (pool_) DestroyDescriptorPool(device, pool_, nullptr);   // frees the sets
     if (pipeline_) DestroyPipeline(device, pipeline_, nullptr);
     if (layout_) DestroyPipelineLayout(device, layout_, nullptr);
@@ -188,7 +242,8 @@ void GpuCompose::shutdown() {
 
 void GpuCompose::set_lut(const uint32_t* lut512) { lut_.assign(lut512, lut512 + kLutWords); }
 
-void GpuCompose::record(VkCommandBuffer cmd, uint32_t slot, const FrameLog& log) {
+void GpuCompose::record(VkCommandBuffer cmd, uint32_t slot, const FrameLog& log,
+                        const std::vector<uint32_t>* hd_refs) {
     if (!ready() || slot >= slots_.size()) return;
     uint32_t* map = slots_[slot].map;
     auto put = [&](uint32_t at, const uint32_t* src, size_t words, size_t max_words) {
@@ -205,11 +260,15 @@ void GpuCompose::record(VkCommandBuffer cmd, uint32_t slot, const FrameLog& log)
     put(kFallbackAt, log.fallback.data(), log.fallback.size(),
         size_t(FrameLog::kLines) * FrameLog::kFallbackWords);
 
-    const Sections sections{kLutAt, kLinesAt, kEventsAt, kPalettesAt, kFallbackAt};
+    const bool hd = hd_ && hd_refs && !hd_refs->empty();
+    if (hd)
+        put(kHdRefsAt, hd_refs->data(), hd_refs->size(), size_t(FrameLog::kLines) * HdMatcher::kLineRefs);
+    const Sections sections{kLutAt,      kLinesAt,      kEventsAt, kPalettesAt, kFallbackAt,
+                            hd ? kHdRefsAt : kNone, scale_, hd_atlas_};
     CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
     CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &slots_[slot].set, 0, nullptr);
     CmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sections), &sections);
-    CmdDispatch(cmd, FrameLog::kWidth / 8, FrameLog::kLines / 8, 1);
+    CmdDispatch(cmd, FrameLog::kWidth / 8, FrameLog::kLines / 8, 1);   // one invocation per NES pixel
 }
 
 }  // namespace nespire

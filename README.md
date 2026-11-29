@@ -8,8 +8,8 @@ Status: runs NROM (mapper 0) and CNROM (mapper 3) games, with sound from
 the APU (all five channels, 44100 Hz). With a Vulkan frontend, frames are
 drawn on the GPU by a compute shader from a log the PPU records, matching
 the cycle-accurate reference PPU pixel for pixel; without one, the
-reference PPU draws them on the CPU. No enhancements yet (HD packs and
-effects come next).
+reference PPU draws them on the CPU. HD packs in Mesen's format load (tile
+replacement; conditions not yet), and shader effects come next.
 
 Core options: **Renderer** (GPU, or Reference (CPU)) and **Check GPU
 frames against the reference PPU** (debugging: draws both, logs any
@@ -17,9 +17,16 @@ difference). For frontends without an options menu the environment
 variables `NESPIRE_RENDERER=gpu|reference` and `NESPIRE_GPU_CHECK=0|1` do
 the same.
 
+HD packs: put a Mesen-format pack (`hires.txt` and its PNG images) in
+`<frontend system folder>/HdPacks/<ROM file name without .nes>/`, or point
+`NESPIRE_HD_PACK` at its folder. The output becomes the pack's scale times
+256x240. Core option **HD packs** (or `NESPIRE_HD=0`) turns them off; it
+applies when a game is loaded. Needs the Vulkan renderer.
+
 ## Build
 
-Needs CMake 3.20+, a C++17 compiler and the Vulkan headers. A shader
+Needs CMake 3.20+, a C++17 compiler, the Vulkan headers and libpng
+(`apt install libpng-dev`). A shader
 compiler (glslc or glslangValidator; `apt install glslc`) is used if found,
 or set with `-DNESPIRE_GLSLC=/path/to/glslc`; without one the build uses
 the committed SPIR-V (`tools/compile_shaders.sh` regenerates it after a
@@ -67,4 +74,15 @@ picks a Vulkan device by name):
 
 ```bash
 build/gpu_compare --frames 600 --dir tests/data/nes-test-roms
+```
+
+HD packs: `hd_pack_test make` plays a ROM and writes a pack with art for
+every tile and palette it drew (`--style nearest` repeats pixels, `epx`
+smooths edges); `hd_pack_test check` draws the ROM with a pack and compares
+each frame with the reference PPU scaled up, which a `nearest` pack must
+match exactly (`--png` saves the last frame, `--time-only` times compose):
+
+```bash
+build/hd_pack_test make game.nes /tmp/pack --scale 4 --style nearest
+build/hd_pack_test check game.nes /tmp/pack --frames 1800
 ```
