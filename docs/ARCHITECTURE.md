@@ -111,27 +111,37 @@ mapper can observe, and nothing that only affects pixels:
 ### Frame log
 
 The GPU builds the frame later from a log, so the log must hold everything
-that affects pixels, with timing.
+that affects pixels. As built (`src/core/frame_log.h`, 2026-11-28), it
+records **what the PPU fetched**, not the registers and memory it fetched
+from:
 
-- **Per scanline**, captured at dot 0: scroll registers (`v`, `x`), `$2000`
-  and `$2001` bits, the CHR bank mapping (8 × 1 KB page indices), the
-  nametable mapping (4 × 1 KB page indices), and the 8 sprites selected by
-  evaluation (or all of them, for the no-limit mode).
-- **Mid-line events**, as (dot, kind, value): writes to `$2001`, `$2005`,
-  `$2006`, `$2007` and palette, and CHR bank switches, that land while the
-  line is being drawn. Most games have none. Games with raster effects
-  (split scrolling mid-line, palette changes) have a handful.
-- **Memory snapshots** taken at the end of the frame: CHR pages that were
-  referenced, nametable RAM, palette RAM, OAM. If VRAM is changed while
-  rendering is on (rare, and usually a game bug), the change is logged as
-  an event instead.
+- **Per visible line**, 52 32-bit words: a header (`$2001` mask, fine X,
+  flags, sprite count), the 32 palette bytes as they were at the line's
+  first pixel, the 34 background tiles the PPU fetched for the line (two
+  prefetched at dots 321–336 of the line before), each as its two pattern
+  bytes plus 2 attribute bits, and the line's 8 sprites as X, attributes
+  and their two pattern bytes (already flipped).
+- **Fallback pixels**: the reference PPU's frame. A line is flagged
+  **irregular**, and drawn from these pixels, when the fetches can't
+  reproduce it: rendering was off at its first pixel, or `$2001`, the
+  palette or fine X was written while it was being drawn.
 
-The pixel colour of dot *d* on line *y* is then a pure function of the
-line record plus the events before *d*. That is what lets the GPU draw
-pixels in parallel.
+Recording fetches makes mid-line scroll changes (`$2005`/`$2006` during
+rendering) and CHR bank switches free: they change what gets fetched, and
+the log has the result. The pixel at *x* on a regular line is a pure
+function of the line's record, which is what lets the GPU draw pixels in
+parallel. Real games are nearly all regular lines: over 1,800 frames of
+Super Mario Bros. gameplay 96.7% of lines are composed from the log (the
+rest are its status-bar split line and blanked frames); Donkey Kong 99.2%.
 
-**Open:** the exact event encoding. Early lean: a fixed 8-byte record
-`{u16 dot, u16 line, u8 kind, u8 pad, u16 value}` in a storage buffer.
+This replaces the earlier idea of per-line register snapshots plus memory
+snapshots plus a mid-line event list, which needed the GPU to re-run the
+PPU's fetch logic and every mapper's banking.
+
+Still to add for the G-buffer: each tile's and sprite's identity (its CHR
+address, resolved through the mapper to an offset in CHR ROM/RAM), which
+HD packs and effect rules key on. Irregular lines will need a way to carry
+that too, or they stay unenhanced.
 
 ### Mappers
 
@@ -193,10 +203,13 @@ within:
 Internal resolution is a multiple of 256×240 (1×, 2×, 4×, …), set by a
 core option. HD packs need it; plain mode runs at 1×.
 
-**Open:** whether the compose pass is a compute shader (one invocation per
-output pixel) or a raster pass (one quad per tile span and sprite). Lean:
-compute for pass 1, because mid-line events are easiest to apply per pixel,
-and raster for HD substitution, where tiles become textured quads.
+The compose pass is a compute shader (`src/render/shaders/compose.comp`,
+driven by `src/render/gpu_compose.cpp`): one invocation per output pixel,
+writing the frontend's RGBA8 image directly. HD substitution may still use
+a raster pass, where tiles become textured quads. Shaders are GLSL,
+compiled to SPIR-V by glslc at build time when it is installed; otherwise
+the committed `*.spv.inc` copies are used (`tools/compile_shaders.sh`
+regenerates them).
 
 ### G-buffer
 
@@ -311,16 +324,22 @@ entirely.
     once at dot 257, not across dots 65–256 as the hardware does.
   CPU and PPU are aligned so that 2 of each CPU cycle's 3 dots run before
   its bus access; that is the setting that passes all of `ppu_vbl_nmi`.
-- **GPU equals reference:** render the same frame logs with both renderers
-  and compare pixel for pixel. A recorded set of logs from real games is
-  the regression suite.
+- **GPU equals reference:** `tests/gpu_compare` runs a ROM, draws every
+  frame from its log on the GPU (its own Vulkan device) and with the same
+  algorithm in C++, and compares both with the reference PPU pixel for
+  pixel. As of 2026-11-28 every frame matches for the homebrew and test
+  ROMs tried and for Super Mario Bros., Donkey Kong, Donkey Kong Jr.,
+  Excitebike and Friday the 13th, on an RTX 3060 and on the Pi 5's V3D.
+  Still to do: recorded logs from real games as a regression suite that
+  doesn't need the ROMs.
 
 ## Repository layout
 
 ```
 docs/            design documents (this file)
-src/core/        CPU glue, bus, timing PPU, APU, mappers, cartridge loading
-src/render/      reference PPU, Vulkan renderer, shaders
+src/core/        CPU glue, bus, PPU (timing and reference), frame log, mappers, cartridge loading
+src/render/      Vulkan presenter, GPU compose pass, shaders
+tools/           shader compile script
 src/libretro/    libretro entry points
 tests/           CPU test harness, test ROM runner
 third_party/     vendored code, each with its licence
@@ -328,8 +347,6 @@ third_party/     vendored code, each with its licence
 
 ## Open questions
 
-- Frame-log event encoding.
-- Compute or raster for the compose pass.
 - G-buffer packing.
 - Rule file format: TOML as sketched, or Mesen HD pack compatibility so
   existing packs work. Lean: our own format, plus an importer for Mesen

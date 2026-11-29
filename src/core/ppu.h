@@ -11,6 +11,8 @@
 #include <array>
 #include <cstdint>
 
+#include "core/frame_log.h"
+
 namespace nespire {
 
 class Mapper;
@@ -44,6 +46,8 @@ public:
 
     // 256x240 pixels: bits 0-5 colour index, bits 6-8 emphasis (R, G, B).
     const uint16_t* framebuffer() const { return fb_.data(); }
+    // What the GPU needs to redraw the frame; complete when a frame is ready.
+    const FrameLog& frame_log() const { return log_; }
 
     int scanline() const { return scanline_; }
     int dot() const { return dot_; }
@@ -64,6 +68,8 @@ private:
     void evaluate_sprites();
     void fetch_sprite(int slot);
     void draw_pixel();
+    void start_log_line();
+    void mark_midline_change();
 
     Mapper* mapper_ = nullptr;
 
@@ -106,6 +112,8 @@ private:
     std::array<uint8_t, 4096> vram_{};   // 2 KB CIRAM + 2 KB for four-screen boards
 
     std::array<uint16_t, kWidth * kHeight> fb_{};
+    FrameLog log_;
+    uint32_t prefetched_tiles_[2]{};   // fetched at dots 321-336 for the next line
 };
 
 }  // namespace nespire

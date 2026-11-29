@@ -66,6 +66,7 @@ void Ppu::bus_write(uint16_t addr, uint8_t v) {
         const unsigned page = mapper_->nt_page((addr >> 10) & 3);
         vram_[page * 0x400 + (addr & 0x3FF)] = v;
     } else {
+        mark_midline_change();
         palette_entry(addr) = v & 0x3F;
     }
 }
@@ -134,12 +135,16 @@ void Ppu::write_register(uint16_t addr, uint8_t v) {
         ctrl_ = v;
         t_ = uint16_t((t_ & ~0x0C00) | ((v & 0x03) << 10));
         break;
-    case 1: mask_ = v; break;
+    case 1:
+        mark_midline_change();
+        mask_ = v;
+        break;
     case 3: oam_addr_ = v; break;
     case 4: oam_[oam_addr_++] = v; break;
     case 5:
         if (!w_) {
             t_ = uint16_t((t_ & ~0x001F) | (v >> 3));
+            if ((v & 7) != fine_x_) mark_midline_change();
             fine_x_ = v & 7;
         } else {
             t_ = uint16_t((t_ & ~0x73E0) | ((v & 0x07) << 12) | ((v & 0xF8) << 2));
@@ -214,9 +219,18 @@ void Ppu::fetch_background() {
     case 4:
         pt_lo_ = bus_read(uint16_t(((ctrl_ & 0x10) << 8) + nt_byte_ * 16 + ((v_ >> 12) & 7)));
         break;
-    case 6:
+    case 6: {
         pt_hi_ = bus_read(uint16_t(((ctrl_ & 0x10) << 8) + nt_byte_ * 16 + ((v_ >> 12) & 7) + 8));
+        // The tile is complete: log it for the GPU.
+        const uint32_t word = uint32_t(pt_lo_) | uint32_t(pt_hi_) << 8 | uint32_t(at_bits_) << 16;
+        if (dot_ <= 256) {
+            if (scanline_ < 240)
+                log_.line(scanline_)[FrameLog::kWordTiles + 2 + (dot_ - 7) / 8] = word;
+        } else {
+            prefetched_tiles_[(dot_ - 327) / 8] = word;
+        }
         break;
+    }
     case 7:
         increment_x();
         break;
@@ -333,6 +347,37 @@ void Ppu::draw_pixel() {
     fb_[scanline_ * kWidth + x] = uint16_t(colour | ((mask_ & 0xE0) << 1));
 }
 
+// --- Frame log ---------------------------------------------------------------
+
+// Called at a visible line's first pixel: everything that holds for the
+// whole line unless something changes mid-line.
+void Ppu::start_log_line() {
+    uint32_t* line = log_.line(scanline_);
+    const uint32_t flags = rendering() ? 0 : FrameLog::kFlagIrregular;
+    line[FrameLog::kWordHeader] = uint32_t(mask_) | uint32_t(fine_x_) << 8 | flags << 16 |
+                                  uint32_t(cur_.count) << 24;
+    for (int i = 0; i < 8; ++i) {
+        uint32_t w = 0;
+        for (int b = 0; b < 4; ++b) w |= uint32_t(palette_entry(uint16_t(i * 4 + b))) << (8 * b);
+        line[FrameLog::kWordPalette + i] = w;
+    }
+    line[FrameLog::kWordTiles + 0] = prefetched_tiles_[0];
+    line[FrameLog::kWordTiles + 1] = prefetched_tiles_[1];
+    for (int i = 0; i < 8; ++i) {
+        line[FrameLog::kWordSprites + i] =
+            i < cur_.count ? uint32_t(cur_.x[i]) | uint32_t(cur_.attr[i]) << 8 |
+                                 uint32_t(cur_.lo[i]) << 16 | uint32_t(cur_.hi[i]) << 24
+                           : 0;
+    }
+}
+
+// A write that changes how the rest of the line looks in a way the fetched
+// tiles don't capture. Pixels from dot_ on are affected.
+void Ppu::mark_midline_change() {
+    if (scanline_ < 240 && dot_ >= 2 && dot_ <= 256)
+        log_.line(scanline_)[FrameLog::kWordHeader] |= FrameLog::kFlagIrregular << 16;
+}
+
 // --- Timing --------------------------------------------------------------------
 
 void Ppu::step() {
@@ -366,6 +411,7 @@ void Ppu::step() {
             }
             if (dot_ == 337 || dot_ == 339) bus_read(0x2000 | (v_ & 0x0FFF));
         }
+        if (visible && dot_ == 1) start_log_line();
         if (visible && dot_ >= 1 && dot_ <= 256) draw_pixel();
         if (dot_ == 340) cur_ = next_;
     }

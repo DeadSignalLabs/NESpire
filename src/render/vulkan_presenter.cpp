@@ -75,6 +75,16 @@ bool VulkanPresenter::init(const retro_hw_render_interface_vulkan* vk, uint32_t 
             return false;
         }
     }
+
+    // The GPU renderer. Without it frames are drawn by the reference PPU
+    // and uploaded.
+    VulkanDevice dev;
+    dev.get_instance_proc_addr = vk_->get_instance_proc_addr;
+    dev.get_device_proc_addr = vk_->get_device_proc_addr;
+    dev.instance = vk_->instance;
+    dev.gpu = vk_->gpu;
+    dev.device = vk_->device;
+    compose_.init(dev, uint32_t(frames_.size()));
     return true;
 }
 
@@ -158,52 +168,71 @@ void VulkanPresenter::destroy_frame(Frame& f) {
 
 void VulkanPresenter::shutdown() {
     if (!vk_) return;
+    compose_.shutdown();
     for (Frame& f : frames_) destroy_frame(f);
     frames_.clear();
     vk_ = nullptr;
 }
 
-void VulkanPresenter::present(const uint32_t* rgba) {
+void VulkanPresenter::present(const FrameLog& log, const uint16_t* pixels,
+                              const uint32_t lut[64]) {
     if (!vk_) return;
     vk_->wait_sync_index(vk_->handle);
     const uint32_t index = vk_->get_sync_index(vk_->handle);
     if (index >= frames_.size()) return;
     Frame& f = frames_[index];
-    std::memcpy(f.staging_map, rgba, size_t(width_) * height_ * 4);
+    const bool gpu = compose_.ready();
+    if (gpu) {
+        compose_.upload(index, log, pixels, lut);
+    } else {
+        auto* dst = static_cast<uint32_t*>(f.staging_map);
+        for (size_t i = 0; i < size_t(width_) * height_; ++i) dst[i] = lut[pixels[i] & 0x3F];
+    }
 
     ResetCommandPool(vk_->device, f.pool, 0);
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     BeginCommandBuffer(f.cmd, &begin);
 
-    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    // The frontend reads the image in SHADER_READ_ONLY layout: RetroArch
+    // samples it, Arcadia copies it out with a transfer.
+    const VkPipelineStageFlags reader_stages =
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    const VkAccessFlags reader_access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    const VkPipelineStageFlags write_stage =
+        gpu ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
+    const VkAccessFlags write_access = gpu ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
+    const VkImageLayout write_layout =
+        gpu ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 
-    VkImageMemoryBarrier to_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    to_dst.srcAccessMask = f.initialized ? VK_ACCESS_SHADER_READ_BIT : 0;
-    to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    to_dst.oldLayout = f.initialized ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                                     : VK_IMAGE_LAYOUT_UNDEFINED;
-    to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    to_dst.image = f.image;
-    to_dst.subresourceRange = range;
-    CmdPipelineBarrier(f.cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
+    VkImageMemoryBarrier to_write{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    to_write.srcAccessMask = f.initialized ? reader_access : 0;
+    to_write.dstAccessMask = write_access;
+    to_write.oldLayout = f.initialized ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                       : VK_IMAGE_LAYOUT_UNDEFINED;
+    to_write.newLayout = write_layout;
+    to_write.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_write.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_write.image = f.image;
+    to_write.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    CmdPipelineBarrier(f.cmd, reader_stages, write_stage, 0, 0, nullptr, 0, nullptr, 1, &to_write);
 
-    VkBufferImageCopy copy{};
-    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    copy.imageExtent = {width_, height_, 1};
-    CmdCopyBufferToImage(f.cmd, f.staging, f.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    if (gpu) {
+        compose_.record(f.cmd, index, f.view);
+    } else {
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {width_, height_, 1};
+        CmdCopyBufferToImage(f.cmd, f.staging, f.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                             &copy);
+    }
 
-    VkImageMemoryBarrier to_read = to_dst;
-    to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    VkImageMemoryBarrier to_read = to_write;
+    to_read.srcAccessMask = write_access;
+    to_read.dstAccessMask = reader_access;
+    to_read.oldLayout = write_layout;
     to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    CmdPipelineBarrier(f.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
-                       &to_read);
+    CmdPipelineBarrier(f.cmd, write_stage, reader_stages, 0, 0, nullptr, 0, nullptr, 1, &to_read);
     EndCommandBuffer(f.cmd);
     f.initialized = true;
 

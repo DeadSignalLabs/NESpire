@@ -1,0 +1,92 @@
+// Composes one NES frame from the PPU's frame log (src/core/frame_log.h):
+// background and sprite pixels, priority, palette, greyscale. One
+// invocation per output pixel. Lines the log flags as irregular are copied
+// from the reference PPU's pixels instead.
+//
+// Compiled to SPIR-V at build time when glslc is available; the committed
+// compose.spv.inc is used otherwise (regenerate it with
+// tools/compile_shaders.sh after changing this file).
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+// Input, as 32-bit words (offsets in src/render/gpu_compose.h):
+//   [0, 64)        colour index -> RGBA8 (R in the low byte)
+//   [64, +240*52)  frame log lines
+//   then           fallback pixels, two 16-bit colour indices per word
+layout(std430, set = 0, binding = 0) readonly buffer FrameInput {
+    uint words[];
+};
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D outImage;
+
+const uint kLut = 0u;
+const uint kLog = 64u;
+const uint kLineWords = 52u;
+const uint kFallback = kLog + 240u * kLineWords;
+
+// Line layout, matching FrameLog.
+const uint kWordHeader = 0u;
+const uint kWordPalette = 1u;
+const uint kWordTiles = 9u;
+const uint kWordSprites = 43u;
+const uint kFlagIrregular = 1u;
+
+uint fallbackColour(uint x, uint y) {
+    uint i = y * 256u + x;
+    uint w = words[kFallback + i / 2u];
+    return ((i & 1u) == 0u ? w : (w >> 16)) & 0x3Fu;
+}
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= 256u || p.y >= 240u) return;
+    uint x = p.x;
+    uint line = kLog + p.y * kLineWords;
+    uint header = words[line + kWordHeader];
+
+    uint colour;
+    if (((header >> 16) & kFlagIrregular) != 0u) {
+        colour = fallbackColour(x, p.y);
+    } else {
+        uint mask = header & 0xFFu;
+        uint fineX = (header >> 8) & 7u;
+        uint spriteCount = header >> 24;
+
+        // Background: the pixel comes from tile (x + fine X) / 8 of the 34
+        // fetched for this line, the first two prefetched on the line before.
+        uint bg = 0u, bgPalette = 0u;
+        if ((mask & 0x08u) != 0u && (x >= 8u || (mask & 0x02u) != 0u)) {
+            uint q = x + fineX;
+            uint tile = words[line + kWordTiles + q / 8u];
+            uint bit = 7u - (q & 7u);
+            bg = (((tile >> (8u + bit)) & 1u) << 1) | ((tile >> bit) & 1u);
+            bgPalette = (tile >> 16) & 3u;
+        }
+
+        // Sprites: the first opaque one, in OAM order, wins.
+        uint sp = 0u, spPalette = 0u;
+        bool behind = false;
+        if ((mask & 0x10u) != 0u && (x >= 8u || (mask & 0x04u) != 0u)) {
+            for (uint i = 0u; i < spriteCount; ++i) {
+                uint s = words[line + kWordSprites + i];
+                int off = int(x) - int(s & 0xFFu);
+                if (off < 0 || off > 7) continue;
+                uint bit = 7u - uint(off);
+                uint pixel = (((s >> (24u + bit)) & 1u) << 1) | ((s >> (16u + bit)) & 1u);
+                if (pixel == 0u) continue;
+                sp = pixel;
+                spPalette = (s >> 8) & 3u;
+                behind = ((s >> 13) & 1u) != 0u;
+                break;
+            }
+        }
+
+        uint addr = 0u;
+        if (sp != 0u && (bg == 0u || !behind)) addr = 16u | (spPalette << 2) | sp;
+        else if (bg != 0u) addr = (bgPalette << 2) | bg;
+        colour = (words[line + kWordPalette + addr / 4u] >> (8u * (addr & 3u))) & 0x3Fu;
+        if ((mask & 0x01u) != 0u) colour &= 0x30u;   // greyscale
+    }
+
+    imageStore(outImage, ivec2(p), unpackUnorm4x8(words[kLut + colour]));
+}

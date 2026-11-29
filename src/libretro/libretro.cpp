@@ -66,7 +66,8 @@ void context_reset() {
     if (!presenter.init(vk, kWidth, kHeight))
         log(RETRO_LOG_ERROR, "could not set up the Vulkan presenter");
     else
-        log(RETRO_LOG_INFO, "Vulkan presenter ready");
+        log(RETRO_LOG_INFO, "Vulkan presenter ready (%s)",
+            presenter.gpu_rendering() ? "GPU renderer" : "reference PPU upload");
 }
 
 void context_destroy() { presenter.shutdown(); }
@@ -204,14 +205,11 @@ RETRO_API void retro_run(void) {
 
     // Emphasis bits (6-8) aren't applied yet.
     const uint16_t* fb = console.ppu().framebuffer();
-    const bool vulkan = use_vulkan && presenter.ready();
-    const uint32_t* lut = vulkan ? rgba_lut : xrgb_lut;
-    for (size_t i = 0; i < frame.size(); ++i) frame[i] = lut[fb[i] & 0x3F];
-
-    if (vulkan) {
-        presenter.present(frame.data());
+    if (use_vulkan && presenter.ready()) {
+        presenter.present(console.ppu().frame_log(), fb, rgba_lut);
         video_cb(RETRO_HW_FRAME_BUFFER_VALID, kWidth, kHeight, 0);
     } else {
+        for (size_t i = 0; i < frame.size(); ++i) frame[i] = xrgb_lut[fb[i] & 0x3F];
         video_cb(frame.data(), kWidth, kHeight, kWidth * sizeof(uint32_t));
     }
 

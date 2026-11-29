@@ -1,7 +1,9 @@
 // Hands finished frames to the libretro frontend through its Vulkan
-// interface. For now it uploads the reference PPU's frame (RGBA pixels) into
-// the output image; the compose, rule and effect passes from
-// docs/ARCHITECTURE.md will record into the same command buffer instead.
+// interface. Frames are drawn on the GPU by the compose pass
+// (gpu_compose.h) from the PPU's frame log; if that pipeline can't be
+// created, the reference PPU's pixels are uploaded instead. The rule and
+// effect passes from docs/ARCHITECTURE.md will record into the same command
+// buffer.
 #pragma once
 
 #include <cstdint>
@@ -11,6 +13,7 @@
 
 #include "libretro/libretro.h"
 #include "libretro/libretro_vulkan.h"
+#include "render/gpu_compose.h"
 
 namespace nespire {
 
@@ -24,8 +27,12 @@ public:
 
     // Record and hand over one frame. Call from retro_run, then call the
     // video callback with RETRO_HW_FRAME_BUFFER_VALID.
-    // `rgba` is width*height pixels, bytes R, G, B, A.
-    void present(const uint32_t* rgba);
+    // `pixels` is the reference PPU's frame (colour indices), used for the
+    // log's irregular lines or for everything without the GPU renderer.
+    // `lut` maps colour index to RGBA8 (R in the low byte).
+    void present(const FrameLog& log, const uint16_t* pixels, const uint32_t lut[64]);
+    // True when frames are drawn by the GPU compose pass.
+    bool gpu_rendering() const { return compose_.ready(); }
 
     uint32_t width() const { return width_; }
     uint32_t height() const { return height_; }
@@ -52,6 +59,7 @@ private:
     const retro_hw_render_interface_vulkan* vk_ = nullptr;
     uint32_t width_ = 0, height_ = 0;
     std::vector<Frame> frames_;
+    GpuCompose compose_;
 
     PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties = nullptr;
     PFN_vkCreateImage CreateImage = nullptr;

@@ -4,14 +4,19 @@ A NES emulator, built as a libretro core, whose PPU renders on the GPU
 through Vulkan, so that it can do HD tile packs and shader effects such as
 sprites casting drop shadows. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-Status: runs NROM (mapper 0) and CNROM (mapper 3) games, drawn by the
-cycle-accurate reference PPU on the CPU and uploaded into the frontend's
-Vulkan image (or handed over as a software frame). No sound yet. The GPU
-renderer is the next milestone.
+Status: runs NROM (mapper 0) and CNROM (mapper 3) games. Under Vulkan,
+frames are drawn by a compute shader from a log of what the PPU fetched,
+matching the cycle-accurate reference PPU pixel for pixel; without Vulkan
+the reference PPU's frame is sent as a software frame. No sound yet, and
+no enhancements (HD packs, effects) yet.
 
 ## Build
 
-Needs CMake 3.20+, a C++17 compiler and the Vulkan headers.
+Needs CMake 3.20+, a C++17 compiler and the Vulkan headers. If `glslc`
+is installed (Debian/Ubuntu: `apt install glslc`), shaders are compiled at
+build time; otherwise the committed SPIR-V is used. Point CMake at another
+glslc with `-DNESPIRE_GLSLC=/path/to/glslc`. After changing a shader, run
+`tools/compile_shaders.sh` to update the committed copy.
 
 ```bash
 cmake -S . -B build -G Ninja
@@ -47,3 +52,10 @@ result on screen and are saved as `.ppm` next to the ROM. `rom_test` can
 also run any game headless and save a frame:
 `build/rom_test game.nes --frames 300 --ppm out.ppm --buttons 08@200`
 (hold Start from frame 200).
+
+GPU renderer against the reference PPU, pixel for pixel, on any ROM (needs
+a Vulkan driver; takes the same `--frames` and `--buttons` options):
+
+```bash
+build/gpu_compare game.nes --frames 1800 --buttons 08@60 --buttons 00@70
+```
