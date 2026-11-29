@@ -45,6 +45,8 @@ public:
     // Read without side effects (no register reads), for tests and debuggers.
     uint8_t peek(uint16_t addr);
     uint64_t cycles() const { return cycles_; }
+    // For choosing the PPU's outputs (drawing, frame log).
+    Ppu& ppu() { return ppu_; }
 
     // How many of each CPU cycle's 3 PPU dots run before its bus access.
     // Decides which side wins races such as reading $2002 as vblank starts.

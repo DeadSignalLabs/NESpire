@@ -37,6 +37,7 @@ bool VulkanPresenter::load_functions() {
     NESPIRE_LOAD(dev, BindBufferMemory)
     NESPIRE_LOAD(dev, MapMemory)
     NESPIRE_LOAD(dev, CmdCopyBufferToImage)
+    NESPIRE_LOAD(dev, CmdCopyImageToBuffer)
 #undef NESPIRE_LOAD
     return true;
 }
@@ -69,12 +70,44 @@ bool VulkanPresenter::init(const retro_hw_render_interface_vulkan* vk, uint32_t 
     for (uint32_t i = 0; i < 32; ++i)
         if (mask & (1u << i)) count = i + 1;
     frames_.resize(count);
+    std::vector<VkImageView> views;
     for (Frame& f : frames_) {
         if (!create_frame(f)) {
             shutdown();
             return false;
         }
+        views.push_back(f.view);
     }
+    // The compose pass is optional: without it the core falls back to the
+    // reference PPU and present().
+    GpuCompose::Device dev{vk_->instance, vk_->gpu, vk_->device, vk_->get_instance_proc_addr,
+                           vk_->get_device_proc_addr};
+    if (!compose_.init(dev, views)) compose_.shutdown();
+    stats_ = CheckStats{};
+    return true;
+}
+
+bool VulkanPresenter::create_readback(Frame& f) {
+    VkDevice device = vk_->device;
+    VkBufferCreateInfo buf_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    buf_info.size = VkDeviceSize(width_) * height_ * 4;
+    buf_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    buf_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (CreateBuffer(device, &buf_info, nullptr, &f.readback) != VK_SUCCESS) return false;
+    VkMemoryRequirements req;
+    GetBufferMemoryRequirements(device, f.readback, &req);
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.allocationSize = req.size;
+    const VkMemoryPropertyFlags visible =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    alloc.memoryTypeIndex = find_memory_type(req.memoryTypeBits, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (alloc.memoryTypeIndex == UINT32_MAX) alloc.memoryTypeIndex = find_memory_type(req.memoryTypeBits, visible);
+    if (alloc.memoryTypeIndex == UINT32_MAX) return false;
+    if (AllocateMemory(device, &alloc, nullptr, &f.readback_memory) != VK_SUCCESS) return false;
+    if (BindBufferMemory(device, f.readback, f.readback_memory, 0) != VK_SUCCESS) return false;
+    void* map = nullptr;
+    if (MapMemory(device, f.readback_memory, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS) return false;
+    f.readback_map = static_cast<const uint32_t*>(map);
     return true;
 }
 
@@ -148,6 +181,8 @@ bool VulkanPresenter::create_frame(Frame& f) {
 void VulkanPresenter::destroy_frame(Frame& f) {
     VkDevice device = vk_->device;
     if (f.pool) DestroyCommandPool(device, f.pool, nullptr);  // frees f.cmd too
+    if (f.readback) DestroyBuffer(device, f.readback, nullptr);
+    if (f.readback_memory) FreeMemory(device, f.readback_memory, nullptr);
     if (f.staging) DestroyBuffer(device, f.staging, nullptr);
     if (f.staging_memory) FreeMemory(device, f.staging_memory, nullptr);   // unmaps too
     if (f.view) DestroyImageView(device, f.view, nullptr);
@@ -158,28 +193,79 @@ void VulkanPresenter::destroy_frame(Frame& f) {
 
 void VulkanPresenter::shutdown() {
     if (!vk_) return;
+    compose_.shutdown();
     for (Frame& f : frames_) destroy_frame(f);
     frames_.clear();
     vk_ = nullptr;
 }
 
-void VulkanPresenter::present(const uint32_t* rgba) {
-    if (!vk_) return;
+namespace {
+
+// Stages and accesses the frontend uses the image with between our frames:
+// RetroArch samples it, Arcadia 20XX copies it.
+constexpr VkPipelineStageFlags kFrontendStages =
+    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+constexpr VkAccessFlags kFrontendAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+
+}  // namespace
+
+// Waits for this sync index's last frame, finishes its GPU check, and
+// starts recording. Null if the frontend gave an index we have no image for.
+VulkanPresenter::Frame* VulkanPresenter::begin_frame() {
+    if (!vk_) return nullptr;
     vk_->wait_sync_index(vk_->handle);
     const uint32_t index = vk_->get_sync_index(vk_->handle);
-    if (index >= frames_.size()) return;
+    if (index >= frames_.size()) return nullptr;
     Frame& f = frames_[index];
-    std::memcpy(f.staging_map, rgba, size_t(width_) * height_ * 4);
-
+    finish_check(f);
     ResetCommandPool(vk_->device, f.pool, 0);
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     BeginCommandBuffer(f.cmd, &begin);
+    ++frame_count_;
+    return &f;
+}
+
+void VulkanPresenter::end_frame(Frame& f) {
+    EndCommandBuffer(f.cmd);
+    f.initialized = true;
+    vk_->set_image(vk_->handle, &f.retro_image, 0, nullptr, VK_QUEUE_FAMILY_IGNORED);
+    vk_->set_command_buffers(vk_->handle, 1, &f.cmd);
+}
+
+// The GPU has finished this slot's last frame (wait_sync_index), so its
+// readback holds what the compose pass drew.
+void VulkanPresenter::finish_check(Frame& f) {
+    if (!f.check_pending) return;
+    f.check_pending = false;
+    ++stats_.frames;
+    const size_t n = size_t(width_) * height_;
+    uint32_t pixels = 0;
+    size_t first = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (f.readback_map[i] == f.expected[i]) continue;
+        if (!pixels++) first = i;
+    }
+    if (!pixels) return;
+    ++stats_.mismatched;
+    stats_.frame = f.check_frame;
+    stats_.x = uint32_t(first % width_);
+    stats_.y = uint32_t(first / width_);
+    stats_.got = f.readback_map[first];
+    stats_.want = f.expected[first];
+    stats_.pixels = pixels;
+}
+
+void VulkanPresenter::present(const uint32_t* rgba) {
+    Frame* fp = begin_frame();
+    if (!fp) return;
+    Frame& f = *fp;
+    std::memcpy(f.staging_map, rgba, size_t(width_) * height_ * 4);
 
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
     VkImageMemoryBarrier to_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    to_dst.srcAccessMask = f.initialized ? VK_ACCESS_SHADER_READ_BIT : 0;
+    to_dst.srcAccessMask = 0;
     to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     to_dst.oldLayout = f.initialized ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                                      : VK_IMAGE_LAYOUT_UNDEFINED;
@@ -188,8 +274,8 @@ void VulkanPresenter::present(const uint32_t* rgba) {
     to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     to_dst.image = f.image;
     to_dst.subresourceRange = range;
-    CmdPipelineBarrier(f.cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
+    CmdPipelineBarrier(f.cmd, kFrontendStages, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                       nullptr, 1, &to_dst);
 
     VkBufferImageCopy copy{};
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -198,17 +284,68 @@ void VulkanPresenter::present(const uint32_t* rgba) {
 
     VkImageMemoryBarrier to_read = to_dst;
     to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    to_read.dstAccessMask = kFrontendAccess;
     to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    CmdPipelineBarrier(f.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
-                       &to_read);
-    EndCommandBuffer(f.cmd);
-    f.initialized = true;
+    CmdPipelineBarrier(f.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, kFrontendStages, 0, 0, nullptr, 0,
+                       nullptr, 1, &to_read);
+    end_frame(f);
+}
 
-    vk_->set_image(vk_->handle, &f.retro_image, 0, nullptr, VK_QUEUE_FAMILY_IGNORED);
-    vk_->set_command_buffers(vk_->handle, 1, &f.cmd);
+void VulkanPresenter::present_log(const FrameLog& log, const uint32_t* expected) {
+    if (!compose_.ready()) return;
+    Frame* fp = begin_frame();
+    if (!fp) return;
+    Frame& f = *fp;
+    if (expected && !f.readback && !create_readback(f)) expected = nullptr;
+
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcAccessMask = 0;
+    b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    b.oldLayout = f.initialized ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = f.image;
+    b.subresourceRange = range;
+    CmdPipelineBarrier(f.cmd, kFrontendStages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0,
+                       nullptr, 1, &b);
+
+    compose_.record(f.cmd, uint32_t(&f - frames_.data()), log);
+
+    VkPipelineStageFlags src_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    if (expected) {
+        b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        CmdPipelineBarrier(f.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                           nullptr, 0, nullptr, 1, &b);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {width_, height_, 1};
+        CmdCopyImageToBuffer(f.cmd, f.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, f.readback, 1, &copy);
+        VkBufferMemoryBarrier hb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        hb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        hb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        hb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        hb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        hb.buffer = f.readback;
+        hb.size = VK_WHOLE_SIZE;
+        CmdPipelineBarrier(f.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1,
+                           &hb, 0, nullptr);
+        f.expected.assign(expected, expected + size_t(width_) * height_);
+        f.check_pending = true;
+        f.check_frame = frame_count_;
+        src_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        b.srcAccessMask = 0;   // the copy only read it
+        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    }
+    b.dstAccessMask = kFrontendAccess;
+    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    CmdPipelineBarrier(f.cmd, src_stage, kFrontendStages, 0, 0, nullptr, 0, nullptr, 1, &b);
+    end_frame(f);
 }
 
 }  // namespace nespire

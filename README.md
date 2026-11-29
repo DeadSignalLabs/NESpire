@@ -4,14 +4,25 @@ A NES emulator, built as a libretro core, whose PPU renders on the GPU
 through Vulkan, so that it can do HD tile packs and shader effects such as
 sprites casting drop shadows. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-Status: runs NROM (mapper 0) and CNROM (mapper 3) games, drawn by the
-cycle-accurate reference PPU on the CPU and uploaded into the frontend's
-Vulkan image (or handed over as a software frame). No sound yet. The GPU
-renderer is the next milestone.
+Status: runs NROM (mapper 0) and CNROM (mapper 3) games. With a Vulkan
+frontend, frames are drawn on the GPU by a compute shader from a log the
+PPU records, matching the cycle-accurate reference PPU pixel for pixel;
+without one, the reference PPU draws them on the CPU. No sound yet, and no
+enhancements yet (HD packs and effects come next).
+
+Core options: **Renderer** (GPU, or Reference (CPU)) and **Check GPU
+frames against the reference PPU** (debugging: draws both, logs any
+difference). For frontends without an options menu the environment
+variables `NESPIRE_RENDERER=gpu|reference` and `NESPIRE_GPU_CHECK=0|1` do
+the same.
 
 ## Build
 
-Needs CMake 3.20+, a C++17 compiler and the Vulkan headers.
+Needs CMake 3.20+, a C++17 compiler and the Vulkan headers. A shader
+compiler (glslc or glslangValidator; `apt install glslc`) is used if found,
+or set with `-DNESPIRE_GLSLC=/path/to/glslc`; without one the build uses
+the committed SPIR-V (`tools/compile_shaders.sh` regenerates it after a
+shader change).
 
 ```bash
 cmake -S . -B build -G Ninja
@@ -47,3 +58,11 @@ result on screen and are saved as `.ppm` next to the ROM. `rom_test` can
 also run any game headless and save a frame:
 `build/rom_test game.nes --frames 300 --ppm out.ppm --buttons 08@200`
 (hold Start from frame 200).
+
+GPU renderer against the reference PPU, frame by frame (any ROMs or
+folders; `--no-gpu` checks the frame log on the CPU only, `--device`
+picks a Vulkan device by name):
+
+```bash
+build/gpu_compare --frames 600 --dir tests/data/nes-test-roms
+```

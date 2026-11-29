@@ -1,0 +1,105 @@
+// Compose pass: draws the 256x240 frame from the frame log, one invocation
+// per output pixel. The rules are the reference PPU's draw_pixel(); the log
+// layout is described in src/core/frame_log.h and its constants are repeated
+// here. render/log_compose.cpp is the same code in C++, for tests.
+//
+// Vulkan 1.1 / SPIR-V 1.3, nothing optional: storage buffer, rgba8 storage
+// image, push constants. Kept to integer work and one tile and up to eight
+// sprite reads per pixel, so it stays cheap on a Raspberry Pi 5 (v3dv).
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Everything in one buffer; the push constants give where each part starts
+// (in 32-bit words).
+layout(std430, set = 0, binding = 0) readonly buffer Log { uint w[]; };
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D out_image;
+
+layout(push_constant) uniform Sections {
+    uint lut;        // 512 words: 9-bit pixel value -> RGBA8 (R in the low byte)
+    uint lines;      // 240 line records
+    uint events;
+    uint palettes;
+    uint fallback;
+} pc;
+
+const uint kLineWords = 86u;
+const uint kTileWords = 4u;
+const uint kSpriteWords = 70u;
+const uint kPaletteWords = 8u;
+const uint kFallbackWords = 128u;
+const uint kEventMask = 0u, kEventFineX = 1u, kEventPalette = 2u, kEventV = 3u;
+
+void main() {
+    const uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= 256u || p.y >= 240u) return;
+    const uint x = p.x;
+    const uint dot = x + 1u;
+    const uint line = pc.lines + p.y * kLineWords;
+    const uint h0 = w[line], h1 = w[line + 1u], h2 = w[line + 2u], h3 = w[line + 3u];
+
+    uint value;
+    if (dot >= ((h0 >> 16) & 0x1FFu)) {
+        // Drawn by the CPU.
+        const uint word = w[pc.fallback + (h3 & 0xFFFFu) * kFallbackWords + (x >> 1)];
+        value = (word >> ((x & 1u) * 16u)) & 0xFFFFu;
+    } else {
+        uint mask = h0 & 0xFFu, fine_x = (h0 >> 8) & 7u, v = h1 & 0x7FFFu;
+        const uint first = pc.events + (h2 & 0xFFFFu), count = h2 >> 16;
+        for (uint i = 0u; i < count; ++i) {
+            const uint e = w[first + i];
+            if ((e & 0x1FFu) > dot) break;
+            const uint kind = (e >> 9) & 7u, val = e >> 16;
+            if (kind == kEventMask) mask = val;
+            else if (kind == kEventFineX) fine_x = val;
+            else if (kind == kEventV) v = val;
+        }
+
+        uint addr = 0u;
+        if ((mask & 0x18u) != 0u) {
+            uint bg = 0u, bg_pal = 0u;
+            if ((mask & 0x08u) != 0u && (x >= 8u || (mask & 0x02u) != 0u)) {
+                const uint pos = x + fine_x;
+                const uint tile = w[line + kTileWords + (pos >> 3) * 2u];
+                const uint bit = 7u - (pos & 7u);
+                bg = ((tile >> bit) & 1u) | (((tile >> (8u + bit)) & 1u) << 1);
+                bg_pal = (tile >> 16) & 3u;
+            }
+            uint sp = 0u, sp_pal = 0u;
+            bool behind = false;
+            if ((mask & 0x10u) != 0u && (x >= 8u || (mask & 0x04u) != 0u)) {
+                const uint sprites = (h0 >> 12) & 0xFu;
+                for (uint i = 0u; i < sprites; ++i) {
+                    const uint s = w[line + kSpriteWords + i * 2u];
+                    const int off = int(x) - int(s >> 24);
+                    if (off < 0 || off > 7) continue;
+                    const uint bit = 7u - uint(off);
+                    const uint px = ((s >> bit) & 1u) | (((s >> (8u + bit)) & 1u) << 1);
+                    if (px == 0u) continue;
+                    sp = px;
+                    sp_pal = (s >> 16) & 3u;
+                    behind = ((s >> 21) & 1u) != 0u;
+                    break;
+                }
+            }
+            if (sp != 0u && (bg == 0u || !behind)) addr = 0x10u | (sp_pal << 2) | sp;
+            else if (bg != 0u) addr = (bg_pal << 2) | bg;
+        } else if ((v & 0x3F00u) == 0x3F00u) {
+            // Rendering off: the PPU outputs the palette entry v points at.
+            addr = v & 0x1Fu;
+        }
+        if ((addr & 0x13u) == 0x10u) addr &= 0x0Fu;
+
+        const uint pal = pc.palettes + (h1 >> 16) * kPaletteWords;
+        uint colour = (w[pal + (addr >> 2)] >> ((addr & 3u) * 8u)) & 0xFFu;
+        for (uint i = 0u; i < count; ++i) {
+            const uint e = w[first + i];
+            if ((e & 0x1FFu) > dot) break;
+            if (((e >> 9) & 7u) == kEventPalette && ((e >> 24) & 0x1Fu) == addr)
+                colour = (e >> 16) & 0x3Fu;
+        }
+        if ((mask & 0x01u) != 0u) colour &= 0x30u;   // greyscale
+        value = colour | ((mask & 0xE0u) << 1);
+    }
+    imageStore(out_image, ivec2(p), unpackUnorm4x8(w[pc.lut + value]));
+}

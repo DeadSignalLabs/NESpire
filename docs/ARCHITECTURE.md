@@ -8,7 +8,11 @@ came from. That makes enhancements possible: HD tile replacement, higher
 internal resolution, and user-written shader effects such as sprites
 casting drop shadows on the background.
 
-Status: design draft. Sections marked **Open** are not decided yet.
+Status: design draft, partly built. Sections marked **Open** are not
+decided yet. Built so far: CPU, bus, timing/reference PPU, NROM and CNROM,
+the frame log and the GPU compose pass (pass 1 below), which matches the
+reference PPU pixel for pixel. Passes 2-4 (rules, HD tiles, effects) and
+the G-buffer metadata are not built yet: compose writes colour only.
 
 ## Goals, in priority order
 
@@ -85,9 +89,16 @@ up only on register access and at scheduled events.
 
 ### Timing PPU
 
-As built so far (`src/core/ppu.cpp`), the timing PPU and the reference PPU
-are one class: it steps every dot and also draws every pixel. Splitting
-off a pixel-free mode comes with the frame log.
+As built (`src/core/ppu.cpp`), the timing PPU and the reference PPU are
+one class that steps every dot. It has two outputs, switched separately:
+drawing every pixel (the reference renderer) and recording the frame log.
+In the GPU renderer's mode drawing is off; the PPU still runs the fetch
+pipeline and shifters every dot, and works out sprite 0 hit from sprite
+0's pixels and the background bit under them only. That saves little CPU
+today (about 10%: 1.73 to 1.59 ms per frame for Super Mario Bros. on the
+x86 test machine), because the per-dot stepping, not the pixel drawing, is
+the main cost. A lazy timing PPU (catch up on register access and at
+scheduled events) is the larger saving, if the Pi 5 needs it.
 
 The timing PPU emulates everything about the PPU that the CPU or the
 mapper can observe, and nothing that only affects pixels:
@@ -130,8 +141,49 @@ The pixel colour of dot *d* on line *y* is then a pure function of the
 line record plus the events before *d*. That is what lets the GPU draw
 pixels in parallel.
 
-**Open:** the exact event encoding. Early lean: a fixed 8-byte record
-`{u16 dot, u16 line, u8 kind, u8 pad, u16 value}` in a storage buffer.
+**Decided (2026-11-29): the encoding.** All 32-bit words, in one storage
+buffer; `src/core/frame_log.h` has the exact layout, and
+`src/render/shaders/compose.comp` repeats its constants.
+
+- **Line record**, 86 words, one per visible line. A 4-word header: `$2001`,
+  fine X, `v`, the palette (an index into a list of 32-byte palettes, one
+  added only when the palette changed since the last line), the line's
+  event range, and how the line is drawn (below). Then the line's
+  **background tiles as fetched**, not the scroll registers: 33 tiles in
+  shifter order (2 prefetched on the line before, 31 from this line), each
+  the two pattern bytes, the 2-bit palette, and the tile's physical CHR
+  address (its identity for the rule pass: `address >> 4`). Then the 8
+  sprites as fetched for the line: pattern bytes (already flipped), the
+  attribute byte, X, physical CHR address and OAM slot.
+- **Events**, one word each: dot (9 bits), kind (3 bits), value (16 bits);
+  the line is implied by the line record's event range. Kinds: `$2001`
+  writes, fine X writes (`$2005`), palette writes (folded address and
+  colour), and `v` changes. `v` only shows while rendering is off (the PPU
+  then outputs the palette entry `v` points at), so a `v` change is logged
+  only then, and only when it changes which entry that is. 4096 events per
+  frame at most; nametable uploads with rendering off log none.
+
+Why tiles as fetched rather than scroll state plus memory snapshots: the
+timing PPU makes these fetches anyway (mappers watch the PPU bus), so
+storing their results costs almost nothing, and it makes mid-line `$2006`
+and `$2005` scroll splits, CHR bank switches and VRAM written mid-frame
+exact without the GPU replaying `v`. It is about 85 KB per frame, about
+5 MB/s, less than uploading the finished RGBA frame (245 KB per frame).
+
+**What the log cannot describe, the CPU draws.** If rendering is switched
+on or off during a line's prefetch (dots 321-337 of the line before) or
+its dots 1-256, the shifters no longer follow the fetch order, so from
+that dot on the PPU draws that line's pixels itself (with the reference
+renderer's code) and stores them in the log's fallback rows; the line
+header says from which dot. The same happens if the event list fills.
+This keeps the GPU frame exact for any input. It is rare: in the test
+corpus most games need it on 0 lines per frame, and a few test ROMs on a
+handful of lines in total.
+
+Snapshots taken at the end of the frame (vblank start), for the passes
+after compose: nametable RAM, palette RAM, OAM, and the physical 1 KB CHR
+pages fetched during the frame with their contents. The compose pass
+doesn't read them.
 
 ### Mappers
 
@@ -193,10 +245,22 @@ within:
 Internal resolution is a multiple of 256×240 (1×, 2×, 4×, …), set by a
 core option. HD packs need it; plain mode runs at 1×.
 
-**Open:** whether the compose pass is a compute shader (one invocation per
-output pixel) or a raster pass (one quad per tile span and sprite). Lean:
-compute for pass 1, because mid-line events are easiest to apply per pixel,
-and raster for HD substitution, where tiles become textured quads.
+**Decided (2026-11-29): the compose pass is a compute shader**, one
+invocation per output pixel (`src/render/shaders/compose.comp`, 8x8
+workgroups), writing the output image as an `rgba8` storage image through
+a 512-entry lookup table (9-bit pixel value to RGBA). Each pixel reads its
+line header, scans the line's events (usually none), one tile and up to 8
+sprites. Vulkan 1.1 core only, no optional features. GLSL is compiled to
+SPIR-V at build time by glslc or glslangValidator (CMake finds either, or
+takes `NESPIRE_GLSLC`); builds without one use the SPIR-V committed next
+to the shader, regenerated by `tools/compile_shaders.sh`. **Open:** raster
+for HD substitution, where tiles become textured quads (lean unchanged).
+
+The presenter (`src/render/vulkan_presenter.cpp`) records compose into the
+command buffer it hands the frontend, into the same RGBA image with
+`TRANSFER_SRC` usage, handed over in `SHADER_READ_ONLY_OPTIMAL`. Without
+a Vulkan context, or if the compose pipeline can't be built, the core
+uses the reference PPU.
 
 ### G-buffer
 
@@ -311,25 +375,36 @@ entirely.
     once at dot 257, not across dots 65–256 as the hardware does.
   CPU and PPU are aligned so that 2 of each CPU cycle's 3 dots run before
   its bus access; that is the setting that passes all of `ppu_vbl_nmi`.
-- **GPU equals reference:** render the same frame logs with both renderers
-  and compare pixel for pixel. A recorded set of logs from real games is
-  the regression suite.
+- **GPU equals reference:** `tests/gpu_compare` runs each ROM on two
+  consoles fed the same input, one drawing with the reference PPU and one
+  in the GPU renderer's mode (frame log, no drawing). Every frame it draws
+  the log with the CPU compose (`src/render/log_compose.cpp`, the shader's
+  rules in C++) and with the GPU compose pass, reads the GPU result back,
+  and compares both with the reference frame as 9-bit values (an identity
+  lookup table makes the GPU write the value, not a colour). It also
+  checks the two consoles stay in step to the CPU cycle. In a frontend,
+  the core option "Check GPU frames against the reference PPU" (or
+  `NESPIRE_GPU_CHECK=1`) does the same comparison on the presented RGBA
+  frames and logs any difference. As of 2026-11-29: 0 differing frames
+  across the test ROMs and 200+ NROM/CNROM games (600 frames each, with
+  pseudo-random input), on an RTX 3060 and on llvmpipe; and in Arcadia
+  20XX on x86. Not yet run on the Pi 5's v3dv.
 
 ## Repository layout
 
 ```
 docs/            design documents (this file)
 src/core/        CPU glue, bus, timing PPU, APU, mappers, cartridge loading
-src/render/      reference PPU, Vulkan renderer, shaders
+src/render/      Vulkan presenter, GPU compose pass, CPU compose (tests), shaders
 src/libretro/    libretro entry points
-tests/           CPU test harness, test ROM runner
+tests/           CPU test harness, test ROM runner, GPU-vs-reference comparison
+tools/           shader regeneration
 third_party/     vendored code, each with its licence
 ```
 
 ## Open questions
 
-- Frame-log event encoding.
-- Compute or raster for the compose pass.
+- Raster or compute for HD substitution (compose itself is compute).
 - G-buffer packing.
 - Rule file format: TOML as sketched, or Mesen HD pack compatibility so
   existing packs work. Lean: our own format, plus an importer for Mesen

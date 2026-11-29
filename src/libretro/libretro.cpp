@@ -5,6 +5,7 @@
 // context, as an XRGB8888 software frame otherwise. No sound yet (silence).
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -41,6 +42,15 @@ std::vector<uint32_t> frame(kWidth * kHeight, 0);
 // XRGB8888 for the software path.
 uint32_t rgba_lut[64];
 uint32_t xrgb_lut[64];
+// 9-bit pixel value -> RGBA, for the GPU compose pass. Emphasis isn't
+// applied yet, as on the CPU paths.
+uint32_t gpu_lut[512];
+
+// Video options (core options, see retro_set_environment).
+bool want_gpu = true;     // draw with the GPU compose pass when Vulkan allows
+bool gpu_check = false;   // also draw on the CPU and compare (debugging)
+uint64_t check_reported = 0;   // mismatches already logged
+uint64_t check_logged = 0;     // frame count at the last summary
 std::vector<int16_t> silence;
 double audio_carry = 0.0;
 uint64_t frame_count = 0;
@@ -63,10 +73,14 @@ void context_reset() {
         return;
     }
     auto* vk = reinterpret_cast<const retro_hw_render_interface_vulkan*>(iface);
-    if (!presenter.init(vk, kWidth, kHeight))
+    if (!presenter.init(vk, kWidth, kHeight)) {
         log(RETRO_LOG_ERROR, "could not set up the Vulkan presenter");
-    else
-        log(RETRO_LOG_INFO, "Vulkan presenter ready");
+        return;
+    }
+    presenter.set_lut(gpu_lut);
+    check_reported = check_logged = 0;   // the presenter's counts start again
+    log(RETRO_LOG_INFO, "Vulkan presenter ready; GPU compose pass %s",
+        presenter.gpu_ready() ? "ready" : "unavailable, using the reference PPU");
 }
 
 void context_destroy() { presenter.shutdown(); }
@@ -87,6 +101,80 @@ void build_luts() {
         rgba_lut[i] = 0xFF000000u | uint32_t(c.b) << 16 | uint32_t(c.g) << 8 | c.r;
         xrgb_lut[i] = uint32_t(c.r) << 16 | uint32_t(c.g) << 8 | c.b;
     }
+    for (int i = 0; i < 512; ++i) gpu_lut[i] = rgba_lut[i & 0x3F];
+}
+
+void read_options() {
+    retro_variable var{"nespire_renderer", nullptr};
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+        want_gpu = std::strcmp(var.value, "Reference (CPU)") != 0;
+    var = {"nespire_gpu_check", nullptr};
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+        gpu_check = std::strcmp(var.value, "enabled") == 0;
+    // For frontends without an options menu, and scripted tests:
+    // NESPIRE_RENDERER=gpu|reference, NESPIRE_GPU_CHECK=0|1.
+    if (const char* env = std::getenv("NESPIRE_GPU_CHECK")) gpu_check = env[0] == '1';
+    if (const char* env = std::getenv("NESPIRE_RENDERER")) want_gpu = std::strcmp(env, "reference") != 0;
+}
+
+void report_check() {
+    const auto& stats = presenter.check_stats();
+    log(RETRO_LOG_INFO, "GPU check: %llu frames compared with the reference PPU, %llu differ",
+        (unsigned long long)stats.frames, (unsigned long long)stats.mismatched);
+    check_logged = stats.frames;
+}
+
+// Draws the frame just emulated and hands it to the frontend.
+void present_frame() {
+    nespire::Ppu& ppu = console.ppu();
+    const uint16_t* fb = ppu.framebuffer();
+    const bool vulkan = use_vulkan && presenter.ready();
+    const nespire::FrameLog& frame_log = ppu.frame_log();
+
+    if (vulkan && ppu.frame_log_on() && frame_log.complete) {
+        const uint32_t* expected = nullptr;
+        if (gpu_check && ppu.frame_drawn()) {
+            for (size_t i = 0; i < frame.size(); ++i) frame[i] = rgba_lut[fb[i] & 0x3F];
+            expected = frame.data();
+        }
+        presenter.present_log(frame_log, expected);
+        video_cb(RETRO_HW_FRAME_BUFFER_VALID, kWidth, kHeight, 0);
+
+        const auto& stats = presenter.check_stats();
+        if (stats.mismatched > check_reported) {
+            log(RETRO_LOG_WARN,
+                "GPU check: frame %llu differs from the reference PPU in %u pixels, first at "
+                "(%u, %u): %08x, want %08x (%llu of %llu frames differ)",
+                (unsigned long long)stats.frame, stats.pixels, stats.x, stats.y, stats.got,
+                stats.want, (unsigned long long)stats.mismatched, (unsigned long long)stats.frames);
+            check_reported = stats.mismatched;
+        } else if (expected && stats.frames != check_logged &&
+                   (stats.frames == 1 || stats.frames == 60 || stats.frames % 600 == 0)) {
+            report_check();
+        }
+        return;
+    }
+
+    // Reference PPU. Emphasis bits (6-8) aren't applied yet.
+    const uint32_t* lut = vulkan ? rgba_lut : xrgb_lut;
+    for (size_t i = 0; i < frame.size(); ++i) frame[i] = lut[fb[i] & 0x3F];
+    if (vulkan) {
+        presenter.present(frame.data());
+        video_cb(RETRO_HW_FRAME_BUFFER_VALID, kWidth, kHeight, 0);
+    } else {
+        video_cb(frame.data(), kWidth, kHeight, kWidth * sizeof(uint32_t));
+    }
+}
+
+// Chooses what the PPU produces for the next frame. The GPU path needs the
+// frame log; the CPU draws pixels for the reference path, for the GPU check,
+// and for the one frame it takes a newly started log to become complete.
+void choose_ppu_outputs() {
+    nespire::Ppu& ppu = console.ppu();
+    const bool gpu = want_gpu && use_vulkan && presenter.ready() && presenter.gpu_ready();
+    const bool was_logging = ppu.frame_log_on();
+    ppu.set_frame_log(gpu);
+    ppu.set_draw_pixels(!gpu || gpu_check || !was_logging);
 }
 
 uint8_t read_pad(unsigned port) {
@@ -117,6 +205,12 @@ RETRO_API unsigned retro_api_version(void) { return RETRO_API_VERSION; }
 
 RETRO_API void retro_set_environment(retro_environment_t cb) {
     environ_cb = cb;
+    static const retro_variable vars[] = {
+        {"nespire_renderer", "Renderer; GPU|Reference (CPU)"},
+        {"nespire_gpu_check", "Check GPU frames against the reference PPU (debug, slower); disabled|enabled"},
+        {nullptr, nullptr},
+    };
+    environ_cb(RETRO_ENVIRONMENT_SET_VARIABLES, const_cast<retro_variable*>(vars));
     retro_log_callback logging{};
     if (environ_cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &logging)) log_cb = logging.log;
 }
@@ -182,12 +276,15 @@ RETRO_API bool retro_load_game(const retro_game_info* game) {
     }
     use_vulkan = request_vulkan();
     if (!use_vulkan) log(RETRO_LOG_WARN, "no Vulkan context; using the software fallback");
+    read_options();
+    check_reported = check_logged = 0;
     return true;
 }
 
 RETRO_API bool retro_load_game_special(unsigned, const retro_game_info*, size_t) { return false; }
 
 RETRO_API void retro_unload_game(void) {
+    if (gpu_check && presenter.check_stats().frames) report_check();
     loaded = false;
     console = nespire::Console{};
     cartridge = nespire::Cartridge{};
@@ -200,20 +297,12 @@ RETRO_API void retro_run(void) {
     ++frame_count;
     console.set_buttons(0, read_pad(0));
     console.set_buttons(1, read_pad(1));
+    bool options_changed = false;
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &options_changed) && options_changed)
+        read_options();
+    choose_ppu_outputs();
     console.run_frame();
-
-    // Emphasis bits (6-8) aren't applied yet.
-    const uint16_t* fb = console.ppu().framebuffer();
-    const bool vulkan = use_vulkan && presenter.ready();
-    const uint32_t* lut = vulkan ? rgba_lut : xrgb_lut;
-    for (size_t i = 0; i < frame.size(); ++i) frame[i] = lut[fb[i] & 0x3F];
-
-    if (vulkan) {
-        presenter.present(frame.data());
-        video_cb(RETRO_HW_FRAME_BUFFER_VALID, kWidth, kHeight, 0);
-    } else {
-        video_cb(frame.data(), kWidth, kHeight, kWidth * sizeof(uint32_t));
-    }
+    present_frame();
 
     // Silence, at the right rate so the frontend's audio sync stays happy.
     audio_carry += kSampleRate / kFps;

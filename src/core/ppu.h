@@ -2,14 +2,20 @@
 //
 // This is the cycle-accurate CPU-side PPU: it does the registers, timing,
 // sprite 0 hit and overflow, and drives the PPU address bus as the real
-// chip does, so mappers see the same fetches. It also draws every pixel,
-// which makes it the reference renderer from docs/ARCHITECTURE.md (the test
-// oracle and the software fallback). The GPU renderer will later draw from
-// a frame log instead; this class then gains a mode that skips pixels.
+// chip does, so mappers see the same fetches. Two outputs, each switchable:
+// - it draws every pixel (the reference renderer from docs/ARCHITECTURE.md,
+//   the test oracle and the software fallback);
+// - it records a frame log (core/frame_log.h) that the GPU compose pass
+//   draws the frame from.
+// With drawing off it only works out sprite 0 hit, plus the pixels of the
+// odd line the log cannot describe.
 #pragma once
 
 #include <array>
 #include <cstdint>
+#include <vector>
+
+#include "core/frame_log.h"
 
 namespace nespire {
 
@@ -43,7 +49,19 @@ public:
     }
 
     // 256x240 pixels: bits 0-5 colour index, bits 6-8 emphasis (R, G, B).
+    // Only complete when drawing was on for the whole frame (frame_drawn()).
     const uint16_t* framebuffer() const { return fb_.data(); }
+
+    // Outputs. Drawing is on and logging off after power-on. Changes take
+    // effect at once; the frame in progress is then incomplete.
+    void set_draw_pixels(bool on);
+    void set_frame_log(bool on);
+    bool draw_pixels() const { return draw_pixels_; }
+    bool frame_log_on() const { return log_on_; }
+    // The last finished frame's log (finished when vblank starts).
+    const FrameLog& frame_log() const { return logs_[done_]; }
+    // True if the last finished frame was drawn in full into framebuffer().
+    bool frame_drawn() const { return drawn_; }
 
     int scanline() const { return scanline_; }
     int dot() const { return dot_; }
@@ -64,6 +82,18 @@ private:
     void evaluate_sprites();
     void fetch_sprite(int slot);
     void draw_pixel();
+    void check_sprite0();
+
+    // Frame log.
+    FrameLog& building() { return logs_[done_ ^ 1]; }
+    void log_event(FrameLog::EventKind kind, uint32_t value);
+    void log_v_change();
+    static uint32_t shown_entry(uint16_t v);
+    void log_line_start();
+    void log_line_end();
+    void log_tile(int line, int slot);
+    void log_frame_end();
+    void mark_chr(uint32_t physical);
 
     Mapper* mapper_ = nullptr;
 
@@ -97,6 +127,8 @@ private:
         bool has_zero = false;
         uint8_t y[8]{}, tile[8]{}, attr[8]{}, x[8]{};
         uint8_t lo[8]{}, hi[8]{};   // pattern row, already flipped horizontally
+        uint8_t index[8]{};         // OAM slot (frame log only)
+        uint32_t chr[8]{};          // physical CHR address of the row (frame log only)
     };
     LineSprites next_, cur_;
 
@@ -106,6 +138,26 @@ private:
     std::array<uint8_t, 4096> vram_{};   // 2 KB CIRAM + 2 KB for four-screen boards
 
     std::array<uint16_t, kWidth * kHeight> fb_{};
+
+    // Outputs.
+    bool draw_pixels_ = true;
+    bool draw_armed_ = false;   // drawing has been on since this frame began
+    bool drawn_ = false;
+    bool log_on_ = false;
+    bool log_armed_ = false;    // logging has been on since the prefetch for line 0
+    FrameLog logs_[2];
+    int done_ = 0;              // logs_[done_] is finished, the other is being built
+
+    // Frame log state for the line being drawn.
+    uint32_t line_cpu_from_ = FrameLog::kNoCpuPixels;
+    bool line_rendering_ = false;
+    uint32_t line_first_event_ = 0;
+    uint32_t line_shown_entry_ = 0;   // palette entry v selects, as last logged
+    // Rendering during the prefetch (dots 321-337) for the next line.
+    bool prefetch_on_ = false, prefetch_mixed_ = false;
+    uint32_t palette_version_ = 0;       // bumped on every palette write
+    uint32_t logged_palette_version_ = 0;
+    std::vector<uint8_t> chr_seen_;      // per physical 1 KB CHR page, this frame
 };
 
 }  // namespace nespire
