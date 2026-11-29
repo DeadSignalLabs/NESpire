@@ -33,6 +33,21 @@ roms=(
   ppu_vbl_nmi/rom_singles/10-even_odd_timing.nes
   ppu_open_bus/ppu_open_bus.nes
   oam_read/oam_read.nes
+  apu_test/rom_singles/1-len_ctr.nes
+  apu_test/rom_singles/2-len_table.nes
+  apu_test/rom_singles/3-irq_flag.nes
+  apu_test/rom_singles/4-jitter.nes
+  apu_test/rom_singles/5-len_timing.nes
+  apu_test/rom_singles/6-irq_flag_timing.nes
+  apu_test/rom_singles/7-dmc_basics.nes
+  apu_test/rom_singles/8-dmc_rates.nes
+  cpu_interrupts_v2/rom_singles/1-cli_latency.nes
+  cpu_interrupts_v2/rom_singles/2-nmi_and_brk.nes
+  cpu_interrupts_v2/rom_singles/3-nmi_and_irq.nes
+  cpu_interrupts_v2/rom_singles/4-irq_and_dma.nes
+  cpu_interrupts_v2/rom_singles/5-branch_delays_irq.nes
+  sprdma_and_dmc_dma/sprdma_and_dmc_dma.nes
+  sprdma_and_dmc_dma/sprdma_and_dmc_dma_512.nes
 )
 # Tests that show their result on screen instead of at $6000 (older ones,
 # and CNROM ones, which have no RAM there).
@@ -56,6 +71,11 @@ screen_roms=(
   sprite_overflow_tests/3.Timing.nes
   sprite_overflow_tests/4.Obscure.nes
   sprite_overflow_tests/5.Emulator.nes
+  dmc_dma_during_read4/dma_2007_read.nes
+  dmc_dma_during_read4/dma_2007_write.nes
+  dmc_dma_during_read4/dma_4016_read.nes
+  dmc_dma_during_read4/double_2007_read.nes
+  dmc_dma_during_read4/read_write_2007.nes
 )
 
 if [ "${1:-}" = "--list" ]; then

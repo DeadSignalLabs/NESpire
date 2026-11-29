@@ -27,6 +27,7 @@ endif()
 
 # --- Emulation core (no frontend, no GPU) -----------------------------------
 add_library(nespire_core STATIC
+  src/core/apu.cpp
   src/core/cpu.cpp
   src/core/cartridge.cpp
   src/core/console.cpp

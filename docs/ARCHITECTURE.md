@@ -143,6 +143,40 @@ address, resolved through the mapper to an offset in CHR ROM/RAM), which
 HD packs and effect rules key on. Irregular lines will need a way to carry
 that too, or they stay unenhanced.
 
+### APU
+
+`src/core/apu.*`: both pulse channels, triangle, noise, DMC and the frame
+counter, NTSC only, clocked once per CPU cycle after the bus access. The
+mixer uses the NESdev wiki's nonlinear lookup tables. Each change in the
+mixed level is added to a buffer as a band-limited step (blip-buffer
+style: a 32-tap Blackman-windowed sinc, 15 kHz cutoff, 64 sub-sample
+phases), then integrated and passed through a 90 Hz DC blocker to give
+44100 Hz int16 mono. Timers only do work when they expire and the mixer
+only runs when a channel's output may have changed, so the per-cycle cost
+is a handful of compares.
+
+Approximations, to revisit:
+
+- The triangle holds its sequencer at periods below 2 instead of playing
+  the ultrasonic tone.
+- No 440 Hz high-pass (the console has one); only the 90 Hz one.
+
+The APU's interrupt reaches the CPU one cycle after a `$4015` read would
+see the flag; with that, `apu_test` and `cpu_interrupts_v2` both pass.
+
+**DMA** (`Console::run_dma`) models the 2A03's DMA unit as on the NESdev
+wiki "DMA" page and in Mesen: OAM and DMC DMA share it; it can only halt
+the CPU on a read cycle; reads go on get cycles (even CPU cycles here) and
+OAM writes on put cycles; a DMC fetch needs a halt and a dummy cycle,
+which OAM DMA cycles can stand in for; and every waiting cycle repeats the
+CPU's halted read. A "reload" fetch (the buffer emptied) halts on a put
+cycle and takes 4 cycles, a "load" fetch (started by `$4015`) halts on a
+get cycle 3-4 cycles after the write and takes 3. Joypads shift once per
+run of back-to-back reads (NES-001 behaviour), so a DMC fetch during a
+`$4016` read loses one bit, as on hardware. Not modelled: the aborted and
+unexpected DMC DMAs around an implicit stop, and the bus conflicts when
+the DMA and CPU addresses share their low 5 bits (`$4015`-`$4017`).
+
 ### Mappers
 
 Interface sketch:
@@ -314,7 +348,9 @@ entirely.
 - **CPU:** Tom Harte `nes6502` tests, every cycle's bus access checked.
   Harness: `tests/cpu_harte`.
 - **PPU and system:** blargg's and others' test ROMs (`ppu_vbl_nmi`,
-  `sprite_hit_tests`, `sprite_overflow_tests`, `mmc3_test`), run headless
+  `sprite_hit_tests`, `sprite_overflow_tests`, `apu_test`,
+  `cpu_interrupts_v2`, `sprdma_and_dmc_dma`, `dmc_dma_during_read4`,
+  `mmc3_test`), run headless
   against the reference PPU by `tests/rom_test` and
   `tests/run_test_roms.sh`. MMC3 tests wait for that mapper. As of
   2026-11-28 every ROM the script runs passes except for three things:

@@ -1,8 +1,10 @@
 // libretro entry points for NESpire.
 //
-// Runs the console on the reference PPU and hands each frame to the
-// frontend: uploaded into a Vulkan image when the frontend gives a Vulkan
-// context, as an XRGB8888 software frame otherwise. No sound yet (silence).
+// Runs the console and hands each frame to the frontend: drawn into a
+// Vulkan image by the GPU compose pass (from the PPU's frame log) when the
+// frontend gives a Vulkan context, as an XRGB8888 software frame from the
+// reference PPU otherwise. Sound is the APU's
+// mono output, duplicated to both channels.
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -41,8 +43,8 @@ std::vector<uint32_t> frame(kWidth * kHeight, 0);
 // XRGB8888 for the software path.
 uint32_t rgba_lut[64];
 uint32_t xrgb_lut[64];
-std::vector<int16_t> silence;
-double audio_carry = 0.0;
+std::vector<int16_t> audio_mono;
+std::vector<int16_t> audio_stereo;
 uint64_t frame_count = 0;
 
 void log(retro_log_level level, const char* fmt, ...) {
@@ -213,12 +215,14 @@ RETRO_API void retro_run(void) {
         video_cb(frame.data(), kWidth, kHeight, kWidth * sizeof(uint32_t));
     }
 
-    // Silence, at the right rate so the frontend's audio sync stays happy.
-    audio_carry += kSampleRate / kFps;
-    const size_t frames = size_t(audio_carry);
-    audio_carry -= double(frames);
-    silence.assign(frames * 2, 0);
-    if (audio_batch_cb && frames) audio_batch_cb(silence.data(), frames);
+    // The APU makes kSampleRate samples per second of emulated time.
+    audio_mono.clear();
+    console.take_audio(audio_mono);
+    audio_stereo.resize(audio_mono.size() * 2);
+    for (size_t i = 0; i < audio_mono.size(); ++i)
+        audio_stereo[2 * i] = audio_stereo[2 * i + 1] = audio_mono[i];
+    if (audio_batch_cb && !audio_mono.empty())
+        audio_batch_cb(audio_stereo.data(), audio_mono.size());
 }
 
 RETRO_API size_t retro_serialize_size(void) { return 0; }

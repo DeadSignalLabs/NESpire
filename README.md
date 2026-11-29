@@ -4,11 +4,12 @@ A NES emulator, built as a libretro core, whose PPU renders on the GPU
 through Vulkan, so that it can do HD tile packs and shader effects such as
 sprites casting drop shadows. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-Status: runs NROM (mapper 0) and CNROM (mapper 3) games. Under Vulkan,
-frames are drawn by a compute shader from a log of what the PPU fetched,
-matching the cycle-accurate reference PPU pixel for pixel; without Vulkan
-the reference PPU's frame is sent as a software frame. No sound yet, and
-no enhancements (HD packs, effects) yet.
+Status: runs NROM (mapper 0) and CNROM (mapper 3) games, with sound from
+the APU (all five channels, 44100 Hz). Under Vulkan, frames are drawn by a
+compute shader from a log of what the PPU fetched, matching the
+cycle-accurate reference PPU pixel for pixel; without Vulkan the reference
+PPU's frame is sent as a software frame. No enhancements (HD packs,
+effects) yet.
 
 ## Build
 
@@ -52,6 +53,7 @@ result on screen and are saved as `.ppm` next to the ROM. `rom_test` can
 also run any game headless and save a frame:
 `build/rom_test game.nes --frames 300 --ppm out.ppm --buttons 08@200`
 (hold Start from frame 200).
+`--wav out.wav` saves the audio of those frames (mono, 16-bit, 44100 Hz).
 
 GPU renderer against the reference PPU, pixel for pixel, on any ROM (needs
 a Vulkan driver; takes the same `--frames` and `--buttons` options):

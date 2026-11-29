@@ -1,13 +1,15 @@
 // The whole NES: CPU, PPU, cartridge, controllers and the CPU bus that
 // joins them. Steps one CPU cycle at a time, the PPU three dots per cycle
-// (NTSC). No APU yet: its registers read as idle and writes are dropped.
+// (NTSC), and the APU once per cycle.
 #pragma once
 
 #include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
+#include "core/apu.h"
 #include "core/cartridge.h"
 #include "core/cpu.h"
 #include "core/mapper.h"
@@ -40,6 +42,8 @@ public:
     void set_buttons(int port, uint8_t buttons) { buttons_[port & 1] = buttons; }
 
     const Ppu& ppu() const { return ppu_; }
+    // Appends the audio made since the last call (mono, int16, 44100 Hz).
+    void take_audio(std::vector<int16_t>& out) { apu_.take_samples(out); }
     Mapper* mapper() { return mapper_.get(); }
     std::array<uint8_t, 2048>& ram() { return ram_; }
     // Read without side effects (no register reads), for tests and debuggers.
@@ -52,13 +56,17 @@ public:
 
 private:
     void cycle();
-    void oam_dma();
+    void run_dma(uint16_t cpu_addr);
+    uint8_t dma_cycle(uint16_t addr, bool dmc_fetch = false);
+    void dma_write_cycle(uint8_t v);
+    void end_cycle();
     void clock_devices(int dots);
     uint8_t read(uint16_t addr);
     void write(uint16_t addr, uint8_t v);
 
     Cpu cpu_;
     Ppu ppu_;
+    Apu apu_;
     std::unique_ptr<Mapper> mapper_;
     std::array<uint8_t, 2048> ram_{};
     uint8_t open_bus_ = 0;
@@ -66,8 +74,19 @@ private:
     uint8_t buttons_[2]{};
     uint8_t shift_[2]{};
     bool strobe_ = false;
+    // A pad shifts when its read ends; reads on back-to-back cycles keep
+    // /OE low, so they count as one (DMA's repeated reads rely on this).
+    bool pad_read_[2]{};
+    bool pad_pending_ = false;   // either of the above
+    void clock_pads(uint16_t addr);
 
-    bool dma_pending_ = false;
+    // DMA unit (OAM and DMC). It can only halt the CPU on a read cycle.
+    bool dma_halt_ = false;     // a halt cycle is still needed
+    bool dmc_dummy_ = false;    // the DMC still needs its dummy cycle
+    bool dmc_dma_ = false;      // a DMC fetch is in progress
+    bool oam_dma_ = false;
+    uint16_t oam_count_ = 0;    // OAM DMA bus cycles done (reads and writes)
+    uint8_t oam_value_ = 0;
     uint8_t dma_page_ = 0;
     uint64_t cycles_ = 0;
 };
