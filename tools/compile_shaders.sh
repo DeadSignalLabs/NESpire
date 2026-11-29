@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Regenerates the committed SPIR-V (src/render/shaders/*.spv.inc) from the
-# GLSL sources, for builds on machines without glslc. Run after changing a
-# shader. Uses glslc from PATH, or $GLSLC.
+# Regenerates the committed SPIR-V (src/render/shaders/*.spv.inc) that builds
+# without a shader compiler fall back on. Run it after changing a shader.
+# Uses glslc from PATH, or $GLSLC (the Android NDK has one under
+# ndk/<version>/shader-tools/<host>/glslc).
 set -euo pipefail
 glslc="${GLSLC:-$(command -v glslc || true)}"
 if [ -z "$glslc" ]; then

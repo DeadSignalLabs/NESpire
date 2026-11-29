@@ -2,6 +2,8 @@
 
 #include "core/mapper.h"
 
+#include <algorithm>
+
 namespace nespire {
 
 namespace {
@@ -27,6 +29,38 @@ void Ppu::power() {
     scanline_ = 0;
     dot_ = 0;
     frame_ = 0;
+
+    logs_[0] = FrameLog{};
+    logs_[1] = FrameLog{};
+    done_ = 0;
+    log_armed_ = draw_armed_ = drawn_ = false;
+    line_cpu_from_ = FrameLog::kNoCpuPixels;
+    line_first_event_ = 0;
+    prefetch_on_ = prefetch_mixed_ = false;
+    palette_version_ = logged_palette_version_ = 0;
+    chr_seen_.assign(mapper_ ? (mapper_->chr().size() + 1023) / 1024 : 0, 0);
+}
+
+void Ppu::set_draw_pixels(bool on) {
+    if (!on) draw_armed_ = false;
+    draw_pixels_ = on;
+}
+
+void Ppu::set_frame_log(bool on) {
+    if (on == log_on_) return;
+    log_on_ = on;
+    log_armed_ = false;
+    if (on) {
+        // Start clean; this frame is incomplete anyway. The CPU draws the
+        // rest of the current line.
+        FrameLog& log = building();
+        log.events.clear();
+        log.palettes.clear();
+        log.fallback.clear();
+        log.cpu_lines = 0;
+        line_first_event_ = 0;
+        line_cpu_from_ = 1;
+    }
 }
 
 void Ppu::reset() {
@@ -42,12 +76,18 @@ void Ppu::reset() {
 
 // --- PPU bus -----------------------------------------------------------------
 
-uint8_t& Ppu::palette_entry(uint16_t addr) {
+namespace {
+
+// $3F10/$3F14/$3F18/$3F1C mirror the backdrop entries below them.
+uint16_t fold_palette(uint16_t addr) {
     addr &= 0x1F;
-    // $3F10/$3F14/$3F18/$3F1C mirror the backdrop entries below them.
     if ((addr & 0x13) == 0x10) addr &= 0x0F;
-    return palette_[addr];
+    return addr;
 }
+
+}  // namespace
+
+uint8_t& Ppu::palette_entry(uint16_t addr) { return palette_[fold_palette(addr)]; }
 
 uint8_t Ppu::bus_read(uint16_t addr) {
     addr &= 0x3FFF;
@@ -66,8 +106,10 @@ void Ppu::bus_write(uint16_t addr, uint8_t v) {
         const unsigned page = mapper_->nt_page((addr >> 10) & 3);
         vram_[page * 0x400 + (addr & 0x3FF)] = v;
     } else {
-        mark_midline_change();
-        palette_entry(addr) = v & 0x3F;
+        const uint16_t entry = fold_palette(addr);
+        palette_[entry] = v & 0x3F;
+        ++palette_version_;
+        log_event(FrameLog::kEventPalette, uint32_t(entry) << 8 | (v & 0x3F));
     }
 }
 
@@ -105,6 +147,7 @@ uint8_t Ppu::read_register(uint16_t addr) {
         }
         const bool palette = (v_ & 0x3FFF) >= 0x3F00;
         v_ = uint16_t((v_ + ((ctrl_ & 0x04) ? 32 : 1)) & 0x7FFF);
+        log_v_change();
         refresh_latch(r, palette ? 0x3F : 0xFF);
         return r;
     }
@@ -136,16 +179,16 @@ void Ppu::write_register(uint16_t addr, uint8_t v) {
         t_ = uint16_t((t_ & ~0x0C00) | ((v & 0x03) << 10));
         break;
     case 1:
-        mark_midline_change();
         mask_ = v;
+        log_event(FrameLog::kEventMask, v);
         break;
     case 3: oam_addr_ = v; break;
     case 4: oam_[oam_addr_++] = v; break;
     case 5:
         if (!w_) {
             t_ = uint16_t((t_ & ~0x001F) | (v >> 3));
-            if ((v & 7) != fine_x_) mark_midline_change();
             fine_x_ = v & 7;
+            log_event(FrameLog::kEventFineX, fine_x_);
         } else {
             t_ = uint16_t((t_ & ~0x73E0) | ((v & 0x07) << 12) | ((v & 0xF8) << 2));
         }
@@ -157,12 +200,14 @@ void Ppu::write_register(uint16_t addr, uint8_t v) {
         } else {
             t_ = uint16_t((t_ & 0xFF00) | v);
             v_ = t_;
+            log_v_change();
         }
         w_ = !w_;
         break;
     case 7:
         bus_write(v_, v);
         v_ = uint16_t((v_ + ((ctrl_ & 0x04) ? 32 : 1)) & 0x7FFF);
+        log_v_change();
         break;
     default: break;
     }
@@ -219,18 +264,19 @@ void Ppu::fetch_background() {
     case 4:
         pt_lo_ = bus_read(uint16_t(((ctrl_ & 0x10) << 8) + nt_byte_ * 16 + ((v_ >> 12) & 7)));
         break;
-    case 6: {
+    case 6:
         pt_hi_ = bus_read(uint16_t(((ctrl_ & 0x10) << 8) + nt_byte_ * 16 + ((v_ >> 12) & 7) + 8));
-        // The tile is complete: log it for the GPU.
-        const uint32_t word = uint32_t(pt_lo_) | uint32_t(pt_hi_) << 8 | uint32_t(at_bits_) << 16;
-        if (dot_ <= 256) {
-            if (scanline_ < 240)
-                log_.line(scanline_)[FrameLog::kWordTiles + 2 + (dot_ - 7) / 8] = word;
-        } else {
-            prefetched_tiles_[(dot_ - 327) / 8] = word;
+        if (log_on_) {
+            // Slots 0-1 are prefetched on the line before; 2-32 come from
+            // this line (the tile fetched at dots 249-256 is never shown).
+            if (dot_ >= 321) {
+                const int line = scanline_ == 261 ? 0 : scanline_ + 1;
+                if (line < 240) log_tile(line, (dot_ - 321) >> 3);
+            } else if (scanline_ < 240 && dot_ <= 248) {
+                log_tile(scanline_, 2 + ((dot_ - 1) >> 3));
+            }
         }
         break;
-    }
     case 7:
         increment_x();
         break;
@@ -253,6 +299,7 @@ void Ppu::evaluate_sprites() {
         const uint8_t* s = &oam_[n * 4];
         if (!in_range(s[0])) continue;
         const int i = next_.count++;
+        next_.index[i] = uint8_t(n);
         next_.y[i] = s[0];
         next_.tile[i] = s[1];
         next_.attr[i] = s[2];
@@ -298,6 +345,10 @@ void Ppu::fetch_sprite(int slot) {
     uint8_t lo = bus_read(addr);
     uint8_t hi = bus_read(uint16_t(addr + 8));
     if (slot >= next_.count) lo = hi = 0;
+    else if (log_on_) {
+        next_.chr[slot] = mapper_->chr_physical(addr);
+        mark_chr(next_.chr[slot]);
+    }
     if (flip_h) {
         lo = reverse_bits(lo);
         hi = reverse_bits(hi);
@@ -347,35 +398,132 @@ void Ppu::draw_pixel() {
     fb_[scanline_ * kWidth + x] = uint16_t(colour | ((mask_ & 0xE0) << 1));
 }
 
-// --- Frame log ---------------------------------------------------------------
+// With drawing off, sprite 0 hit still needs the two pixels it compares.
+// Same rules as draw_pixel().
+void Ppu::check_sprite0() {
+    if (sprite0_hit_ || !cur_.has_zero || !rendering()) return;
+    const int x = dot_ - 1;
+    const int off = x - cur_.x[0];
+    if (off < 0 || off > 7 || x == 255) return;
+    if (!(mask_ & 0x10) || (x < 8 && !(mask_ & 0x04))) return;
+    if (!(mask_ & 0x08) || (x < 8 && !(mask_ & 0x02))) return;
+    if (!(((cur_.hi[0] | cur_.lo[0]) >> (7 - off)) & 1)) return;
+    const int bit = 15 - fine_x_;
+    if (!(((bg_hi_ | bg_lo_) >> bit) & 1)) return;
+    sprite0_hit_ = true;
+}
 
-// Called at a visible line's first pixel: everything that holds for the
-// whole line unless something changes mid-line.
-void Ppu::start_log_line() {
-    uint32_t* line = log_.line(scanline_);
-    const uint32_t flags = rendering() ? 0 : FrameLog::kFlagIrregular;
-    line[FrameLog::kWordHeader] = uint32_t(mask_) | uint32_t(fine_x_) << 8 | flags << 16 |
-                                  uint32_t(cur_.count) << 24;
-    for (int i = 0; i < 8; ++i) {
-        uint32_t w = 0;
-        for (int b = 0; b < 4; ++b) w |= uint32_t(palette_entry(uint16_t(i * 4 + b))) << (8 * b);
-        line[FrameLog::kWordPalette + i] = w;
+// --- Frame log -------------------------------------------------------------------
+
+void Ppu::log_event(FrameLog::EventKind kind, uint32_t value) {
+    if (!log_on_ || scanline_ >= 240 || dot_ < 1 || dot_ > 256) return;
+    FrameLog& log = building();
+    if (log.events.size() >= size_t(FrameLog::kMaxEvents)) {
+        // Out of room: the CPU draws the rest of this line.
+        if (line_cpu_from_ > uint32_t(dot_)) line_cpu_from_ = uint32_t(dot_);
+        return;
     }
-    line[FrameLog::kWordTiles + 0] = prefetched_tiles_[0];
-    line[FrameLog::kWordTiles + 1] = prefetched_tiles_[1];
-    for (int i = 0; i < 8; ++i) {
-        line[FrameLog::kWordSprites + i] =
-            i < cur_.count ? uint32_t(cur_.x[i]) | uint32_t(cur_.attr[i]) << 8 |
-                                 uint32_t(cur_.lo[i]) << 16 | uint32_t(cur_.hi[i]) << 24
-                           : 0;
+    log.events.push_back(FrameLog::event(uint32_t(dot_), kind, value));
+}
+
+// v only shows while rendering is off, and then only through the palette
+// entry it selects, so only changes to that are logged (uploads to VRAM
+// with rendering off would otherwise log every byte).
+uint32_t Ppu::shown_entry(uint16_t v) { return (v & 0x3F00) == 0x3F00 ? (v & 0x1F) : 0x100; }
+
+void Ppu::log_v_change() {
+    if (!log_on_ || rendering()) return;
+    const uint32_t shown = shown_entry(v_);
+    if (shown == line_shown_entry_) return;
+    line_shown_entry_ = shown;
+    log_event(FrameLog::kEventV, v_ & 0x7FFF);
+}
+
+void Ppu::mark_chr(uint32_t physical) {
+    const uint32_t page = physical >> 10;
+    if (page < chr_seen_.size()) chr_seen_[page] = 1;
+}
+
+void Ppu::log_tile(int line, int slot) {
+    uint32_t* rec = building().line(line) + FrameLog::kTileWords + slot * 2;
+    rec[0] = uint32_t(pt_lo_) | uint32_t(pt_hi_) << 8 | uint32_t(at_bits_) << 16;
+    const uint16_t addr = uint16_t(((ctrl_ & 0x10) << 8) + nt_byte_ * 16 + ((v_ >> 12) & 7));
+    rec[1] = mapper_->chr_physical(addr);
+    mark_chr(rec[1]);
+}
+
+void Ppu::log_line_start() {
+    FrameLog& log = building();
+    if (log.palettes.empty() || palette_version_ != logged_palette_version_) {
+        for (int i = 0; i < 32; i += 4)
+            log.palettes.push_back(uint32_t(palette_[i]) | uint32_t(palette_[i + 1]) << 8 |
+                                   uint32_t(palette_[i + 2]) << 16 | uint32_t(palette_[i + 3]) << 24);
+        logged_palette_version_ = palette_version_;
+    }
+    const uint32_t palette = uint32_t(log.palettes.size() / FrameLog::kPaletteWords - 1);
+    line_cpu_from_ = FrameLog::kNoCpuPixels;
+    line_first_event_ = uint32_t(log.events.size());
+    line_shown_entry_ = shown_entry(v_);
+
+    uint32_t* h = log.line(scanline_);
+    // Rendering, CPU pixels and the event count are filled in at dot 256.
+    h[0] = uint32_t(mask_) | uint32_t(fine_x_) << 8 | uint32_t(cur_.count) << 12 |
+           (cur_.has_zero ? 1u << 31 : 0u);
+    h[1] = uint32_t(v_ & 0x7FFF) | palette << 16;
+    uint32_t* s = h + FrameLog::kSpriteWords;
+    for (int i = 0; i < FrameLog::kSprites; ++i, s += 2) {
+        if (i < cur_.count) {
+            s[0] = uint32_t(cur_.lo[i]) | uint32_t(cur_.hi[i]) << 8 | uint32_t(cur_.attr[i]) << 16 |
+                   uint32_t(cur_.x[i]) << 24;
+            s[1] = (cur_.chr[i] & 0xFFFFFF) | uint32_t(cur_.index[i] & 63) << 24;
+        } else {
+            s[0] = s[1] = 0;
+        }
     }
 }
 
-// A write that changes how the rest of the line looks in a way the fetched
-// tiles don't capture. Pixels from dot_ on are affected.
-void Ppu::mark_midline_change() {
-    if (scanline_ < 240 && dot_ >= 2 && dot_ <= 256)
-        log_.line(scanline_)[FrameLog::kWordHeader] |= FrameLog::kFlagIrregular << 16;
+void Ppu::log_line_end() {
+    FrameLog& log = building();
+    uint32_t* h = log.line(scanline_);
+    h[0] |= (line_rendering_ ? 1u << 11 : 0u) | line_cpu_from_ << 16;
+    h[2] = line_first_event_ | uint32_t(log.events.size() - line_first_event_) << 16;
+    h[3] = FrameLog::kNoFallback;
+    if (line_cpu_from_ <= 256) {
+        h[3] = uint32_t(log.fallback.size() / FrameLog::kFallbackWords);
+        const uint16_t* row = &fb_[size_t(scanline_) * kWidth];
+        for (int x = 0; x < kWidth; x += 2)
+            log.fallback.push_back(uint32_t(row[x]) | uint32_t(row[x + 1]) << 16);
+        ++log.cpu_lines;
+    }
+}
+
+void Ppu::log_frame_end() {
+    FrameLog& log = building();
+    log.nametables = vram_;
+    log.palette = palette_;
+    log.oam = oam_;
+    log.chr_pages.clear();
+    log.chr.clear();
+    const std::vector<uint8_t>& chr = mapper_->chr();
+    for (size_t page = 0; page < chr_seen_.size(); ++page) {
+        if (!chr_seen_[page]) continue;
+        chr_seen_[page] = 0;
+        log.chr_pages.push_back(uint32_t(page));
+        const size_t begin = page * 1024, end = std::min(begin + 1024, chr.size());
+        log.chr.insert(log.chr.end(), chr.begin() + long(begin), chr.begin() + long(end));
+        log.chr.resize(log.chr_pages.size() * 1024, 0);
+    }
+    log.frame = frame_;
+    log.complete = log_armed_;
+
+    done_ ^= 1;
+    FrameLog& next = building();
+    next.events.clear();
+    next.palettes.clear();
+    next.fallback.clear();
+    next.cpu_lines = 0;
+    next.complete = false;
+    log_armed_ = false;   // set again at the prefetch for the next line 0
 }
 
 // --- Timing --------------------------------------------------------------------
@@ -383,6 +531,31 @@ void Ppu::mark_midline_change() {
 void Ppu::step() {
     const bool visible = scanline_ < 240;
     const bool prerender = scanline_ == 261;
+
+    if (visible && scanline_ == 0 && dot_ == 0) draw_armed_ = draw_pixels_;
+    if (log_on_) {
+        // Track where rendering is switched on or off: the log describes a
+        // line only if rendering stays the same through its prefetch (dots
+        // 321-337 of the line before) and its dots 1-256.
+        if (visible && dot_ == 0) log_line_start();
+        if (visible && dot_ >= 1 && dot_ <= 256) {
+            if (dot_ == 1) {
+                line_rendering_ = rendering();
+                if (line_rendering_ && (prefetch_mixed_ || !prefetch_on_)) line_cpu_from_ = 1;
+            } else if (rendering() != line_rendering_ && line_cpu_from_ > uint32_t(dot_)) {
+                line_cpu_from_ = uint32_t(dot_);
+            }
+        }
+        if (dot_ >= 321 && dot_ <= 337) {
+            if (dot_ == 321) {
+                prefetch_on_ = rendering();
+                prefetch_mixed_ = false;
+                if (prerender) log_armed_ = true;
+            } else if (rendering() != prefetch_on_) {
+                prefetch_mixed_ = true;
+            }
+        }
+    }
 
     if (visible || prerender) {
         if (rendering()) {
@@ -411,8 +584,11 @@ void Ppu::step() {
             }
             if (dot_ == 337 || dot_ == 339) bus_read(0x2000 | (v_ & 0x0FFF));
         }
-        if (visible && dot_ == 1) start_log_line();
-        if (visible && dot_ >= 1 && dot_ <= 256) draw_pixel();
+        if (visible && dot_ >= 1 && dot_ <= 256) {
+            if (draw_pixels_ || (log_on_ && uint32_t(dot_) >= line_cpu_from_)) draw_pixel();
+            else check_sprite0();
+            if (log_on_ && dot_ == 256) log_line_end();
+        }
         if (dot_ == 340) cur_ = next_;
     }
 
@@ -420,6 +596,8 @@ void Ppu::step() {
         if (!suppress_vblank_) vblank_ = true;
         suppress_vblank_ = false;
         frame_ready_ = true;
+        drawn_ = draw_armed_ && draw_pixels_;
+        if (log_on_) log_frame_end();
     }
     if (prerender && dot_ == 1) {
         vblank_ = sprite0_hit_ = overflow_ = false;

@@ -27,6 +27,10 @@ public:
     virtual void chr_write(uint16_t addr, uint8_t v) {
         if (chr_is_ram_) chr_[addr & 0x1FFF] = v;
     }
+    // Where PPU address `addr` ($0000-$1FFF) lands in chr(), with the
+    // current banking. The frame log uses it as a tile's identity.
+    virtual uint32_t chr_physical(uint16_t addr) const { return addr & 0x1FFF; }
+    const std::vector<uint8_t>& chr() const { return chr_; }
     // Which 1 KB page of nametable memory each quadrant ($2000, $2400,
     // $2800, $2C00) uses: 0-1 are the console's CIRAM, 2-3 the extra RAM of
     // four-screen boards.

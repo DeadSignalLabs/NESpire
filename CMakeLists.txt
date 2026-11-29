@@ -42,38 +42,52 @@ else()
   target_compile_options(nespire_core PRIVATE -Wall -Wextra)
 endif()
 
-# --- GPU renderer -------------------------------------------------------------
-# Shaders are compiled to SPIR-V (as C initialiser lists) when glslc is found;
-# otherwise the committed copies in src/render/shaders are used. Regenerate
-# those with tools/compile_shaders.sh after changing a shader.
-find_program(NESPIRE_GLSLC NAMES glslc DOC "glslc, to compile shaders at build time")
+# --- Renderers ----------------------------------------------------------------
+# Shaders are compiled to SPIR-V at build time, as C initialiser lists that
+# the renderer #includes. Without a compiler the build uses the copies
+# committed in src/render/shaders (tools/compile_shaders.sh regenerates them;
+# run it after changing a shader). Point NESPIRE_GLSLC at glslc or
+# glslangValidator if neither is on PATH (the Android NDK ships glslc).
+find_program(NESPIRE_GLSLC NAMES glslc glslangValidator
+             HINTS "$ENV{VULKAN_SDK}/bin"
+             DOC "glslc or glslangValidator, to compile the shaders")
 set(NESPIRE_SHADERS compose)
 set(NESPIRE_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders")
 set(NESPIRE_SHADER_OUTPUTS)
 if(NESPIRE_GLSLC)
   set(NESPIRE_SHADER_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/shaders")
   file(MAKE_DIRECTORY "${NESPIRE_SHADER_INCLUDE}")
+  get_filename_component(glslc_name "${NESPIRE_GLSLC}" NAME_WE)
   foreach(shader ${NESPIRE_SHADERS})
+    set(src "${NESPIRE_SHADER_DIR}/${shader}.comp")
     set(out "${NESPIRE_SHADER_INCLUDE}/${shader}.spv.inc")
-    add_custom_command(
-      OUTPUT "${out}"
-      COMMAND "${NESPIRE_GLSLC}" -O --target-env=vulkan1.1 -mfmt=num -o "${out}"
-              "${NESPIRE_SHADER_DIR}/${shader}.comp"
-      DEPENDS "${NESPIRE_SHADER_DIR}/${shader}.comp"
-      COMMENT "Compiling ${shader}.comp")
+    if(glslc_name STREQUAL "glslangValidator")
+      set(cmd "${NESPIRE_GLSLC}" -V --target-env vulkan1.1 -Os -x -o "${out}" "${src}")
+    else()
+      set(cmd "${NESPIRE_GLSLC}" -O --target-env=vulkan1.1 -mfmt=num -o "${out}" "${src}")
+    endif()
+    add_custom_command(OUTPUT "${out}" COMMAND ${cmd} DEPENDS "${src}"
+                       COMMENT "Compiling ${shader}.comp to SPIR-V" VERBATIM)
     list(APPEND NESPIRE_SHADER_OUTPUTS "${out}")
   endforeach()
+  message(STATUS "Shaders: compiled with ${NESPIRE_GLSLC}")
 else()
-  message(STATUS "glslc not found: using the committed SPIR-V in src/render/shaders")
   set(NESPIRE_SHADER_INCLUDE "${NESPIRE_SHADER_DIR}")
+  message(WARNING "No glslc or glslangValidator found: using the committed SPIR-V in "
+                  "src/render/shaders, which may be older than the GLSL next to it")
 endif()
 
-add_library(nespire_gpu STATIC src/render/gpu_compose.cpp ${NESPIRE_SHADER_OUTPUTS})
-target_include_directories(nespire_gpu PRIVATE "${NESPIRE_SHADER_INCLUDE}")
-target_link_libraries(nespire_gpu PUBLIC nespire_core Vulkan::Headers)
-target_compile_definitions(nespire_gpu PUBLIC VK_NO_PROTOTYPES)
+# CPU compose of a frame log (tests) and the GPU compose pass.
+add_library(nespire_render STATIC
+  src/render/log_compose.cpp
+  src/render/gpu_compose.cpp
+  ${NESPIRE_SHADER_OUTPUTS}
+)
+target_include_directories(nespire_render PRIVATE "${NESPIRE_SHADER_INCLUDE}")
+target_link_libraries(nespire_render PUBLIC nespire_core Vulkan::Headers)
+target_compile_definitions(nespire_render PUBLIC VK_NO_PROTOTYPES)
 if(NOT MSVC)
-  target_compile_options(nespire_gpu PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+  target_compile_options(nespire_render PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 endif()
 
 # --- libretro core ------------------------------------------------------------
@@ -81,7 +95,7 @@ add_library(nespire_libretro SHARED
   src/libretro/libretro.cpp
   src/render/vulkan_presenter.cpp
 )
-target_link_libraries(nespire_libretro PRIVATE nespire_core nespire_gpu Vulkan::Headers)
+target_link_libraries(nespire_libretro PRIVATE nespire_core nespire_render Vulkan::Headers)
 # libretro_vulkan.h includes <libretro.h> without a folder prefix.
 target_include_directories(nespire_libretro PRIVATE third_party/libretro)
 target_compile_definitions(nespire_libretro PRIVATE VK_NO_PROTOTYPES)
@@ -108,12 +122,18 @@ if(NESPIRE_BUILD_TESTS)
   target_link_libraries(rom_test PRIVATE nespire_core)
   set(NESPIRE_TEST_ROM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/nes-test-roms"
       CACHE PATH "Checkout of christopherpow/nes-test-roms")
-  # Draws frames of each ROM with the GPU compose pass and compares them
-  # with the reference PPU. Loads libvulkan at run time.
-  add_executable(gpu_compare tests/gpu_compare.cpp)
-  target_link_libraries(gpu_compare PRIVATE nespire_gpu ${CMAKE_DL_LIBS})
-
   add_test(NAME test_roms
            COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_test_roms.sh"
                    "$<TARGET_FILE:rom_test>" "${NESPIRE_TEST_ROM_DIR}")
+
+  # Draws ROMs with the frame log (on the CPU and with the GPU compose pass)
+  # and compares every frame with the reference PPU. Loads libvulkan at run
+  # time; with no Vulkan device it checks the CPU compose only.
+  add_executable(gpu_compare tests/gpu_compare.cpp)
+  target_link_libraries(gpu_compare PRIVATE nespire_render ${CMAKE_DL_LIBS})
+  if(NOT MSVC)
+    target_compile_options(gpu_compare PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+  endif()
+  add_test(NAME gpu_compare
+           COMMAND gpu_compare --frames 300 --dir "${NESPIRE_TEST_ROM_DIR}")
 endif()

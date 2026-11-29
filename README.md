@@ -5,19 +5,25 @@ through Vulkan, so that it can do HD tile packs and shader effects such as
 sprites casting drop shadows. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 Status: runs NROM (mapper 0) and CNROM (mapper 3) games, with sound from
-the APU (all five channels, 44100 Hz). Under Vulkan, frames are drawn by a
-compute shader from a log of what the PPU fetched, matching the
-cycle-accurate reference PPU pixel for pixel; without Vulkan the reference
-PPU's frame is sent as a software frame. No enhancements (HD packs,
-effects) yet.
+the APU (all five channels, 44100 Hz). With a Vulkan frontend, frames are
+drawn on the GPU by a compute shader from a log the PPU records, matching
+the cycle-accurate reference PPU pixel for pixel; without one, the
+reference PPU draws them on the CPU. No enhancements yet (HD packs and
+effects come next).
+
+Core options: **Renderer** (GPU, or Reference (CPU)) and **Check GPU
+frames against the reference PPU** (debugging: draws both, logs any
+difference). For frontends without an options menu the environment
+variables `NESPIRE_RENDERER=gpu|reference` and `NESPIRE_GPU_CHECK=0|1` do
+the same.
 
 ## Build
 
-Needs CMake 3.20+, a C++17 compiler and the Vulkan headers. If `glslc`
-is installed (Debian/Ubuntu: `apt install glslc`), shaders are compiled at
-build time; otherwise the committed SPIR-V is used. Point CMake at another
-glslc with `-DNESPIRE_GLSLC=/path/to/glslc`. After changing a shader, run
-`tools/compile_shaders.sh` to update the committed copy.
+Needs CMake 3.20+, a C++17 compiler and the Vulkan headers. A shader
+compiler (glslc or glslangValidator; `apt install glslc`) is used if found,
+or set with `-DNESPIRE_GLSLC=/path/to/glslc`; without one the build uses
+the committed SPIR-V (`tools/compile_shaders.sh` regenerates it after a
+shader change).
 
 ```bash
 cmake -S . -B build -G Ninja
@@ -55,9 +61,10 @@ also run any game headless and save a frame:
 (hold Start from frame 200).
 `--wav out.wav` saves the audio of those frames (mono, 16-bit, 44100 Hz).
 
-GPU renderer against the reference PPU, pixel for pixel, on any ROM (needs
-a Vulkan driver; takes the same `--frames` and `--buttons` options):
+GPU renderer against the reference PPU, frame by frame (any ROMs or
+folders; `--no-gpu` checks the frame log on the CPU only, `--device`
+picks a Vulkan device by name):
 
 ```bash
-build/gpu_compare game.nes --frames 1800 --buttons 08@60 --buttons 00@70
+build/gpu_compare --frames 600 --dir tests/data/nes-test-roms
 ```

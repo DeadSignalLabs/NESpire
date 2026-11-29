@@ -56,8 +56,9 @@ public:
         // ANDed with the byte at that address.
         if (addr >= 0x8000) bank_ = v & prg_[(addr - 0x8000) % prg_.size()];
     }
-    uint8_t chr_read(uint16_t addr) override {
-        return chr_[(size_t(bank_) * 0x2000 + (addr & 0x1FFF)) % chr_.size()];
+    uint8_t chr_read(uint16_t addr) override { return chr_[chr_physical(addr)]; }
+    uint32_t chr_physical(uint16_t addr) const override {
+        return uint32_t((size_t(bank_) * 0x2000 + (addr & 0x1FFF)) % chr_.size());
     }
 
 private:
