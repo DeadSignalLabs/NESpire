@@ -136,6 +136,7 @@ private:
         bool silent = true;
         bool irq = false;
         bool dma_request = false;
+        uint8_t load_delay = 0;   // cycles until a $4015-started fetch is requested
 
         void restart() { address = sample_address; remaining = sample_length; }
         bool clock_timer();

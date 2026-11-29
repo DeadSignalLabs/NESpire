@@ -56,9 +56,10 @@ public:
 
 private:
     void cycle();
-    void oam_dma();
-    void dmc_dma();
-    void idle_cycle();
+    void run_dma(uint16_t cpu_addr);
+    uint8_t dma_cycle(uint16_t addr, bool dmc_fetch = false);
+    void dma_write_cycle(uint8_t v);
+    void end_cycle();
     void clock_devices(int dots);
     uint8_t read(uint16_t addr);
     void write(uint16_t addr, uint8_t v);
@@ -73,8 +74,19 @@ private:
     uint8_t buttons_[2]{};
     uint8_t shift_[2]{};
     bool strobe_ = false;
+    // A pad shifts when its read ends; reads on back-to-back cycles keep
+    // /OE low, so they count as one (DMA's repeated reads rely on this).
+    bool pad_read_[2]{};
+    bool pad_pending_ = false;   // either of the above
+    void clock_pads(uint16_t addr);
 
-    bool dma_pending_ = false;
+    // DMA unit (OAM and DMC). It can only halt the CPU on a read cycle.
+    bool dma_halt_ = false;     // a halt cycle is still needed
+    bool dmc_dummy_ = false;    // the DMC still needs its dummy cycle
+    bool dmc_dma_ = false;      // a DMC fetch is in progress
+    bool oam_dma_ = false;
+    uint16_t oam_count_ = 0;    // OAM DMA bus cycles done (reads and writes)
+    uint8_t oam_value_ = 0;
     uint8_t dma_page_ = 0;
     uint64_t cycles_ = 0;
 };

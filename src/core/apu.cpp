@@ -170,7 +170,7 @@ bool Apu::Noise::clock_timer() {
 }
 
 bool Apu::Dmc::clock_timer() {
-    timer = uint16_t(period - 1);
+    timer = uint16_t(period / 2 - 1);   // period is in CPU cycles
     const uint8_t before = level;
     if (!silent) {
         if (shift & 1) {
@@ -211,7 +211,7 @@ void Apu::power() {
     noise_.period = kNoisePeriod[0] / 2 - 1;
     dmc_ = Dmc{};
     dmc_.period = kDmcPeriod[0];
-    dmc_.timer = uint16_t(dmc_.period - 1);
+    dmc_.timer = uint16_t(dmc_.period / 2 - 1);
     time_base_ = sample_time();   // the output timeline carries on
     cycle_ = cycle_base_ = 0;
     mode5_ = false;
@@ -321,10 +321,16 @@ void Apu::write(uint16_t addr, uint8_t v) {
         }
         dmc_.irq = false;
         if (v & 0x10) {
-            if (!dmc_.remaining) dmc_.restart();
+            if (!dmc_.remaining) {
+                dmc_.restart();
+                // A "load" DMA halts on a get cycle 3 or 4 cycles after the
+                // write (a fetch is requested the cycle before its halt).
+                if (!dmc_.buffer_full) dmc_.load_delay = (cycle_ & 1) ? 3 : 4;
+            }
         } else {
             dmc_.remaining = 0;
             dmc_.dma_request = false;
+            dmc_.load_delay = 0;
         }
         break;
     }
@@ -458,12 +464,19 @@ void Apu::clock() {
         else dirty_ |= pulse_[1].clock_timer();
         if (noise_.timer) --noise_.timer;
         else dirty_ |= noise_.clock_timer();
+    } else {
+        // The DMC also counts APU cycles, but on the other half: which half
+        // decides how long its DMA stalls the CPU (usually 4 cycles).
+        if (dmc_.timer) --dmc_.timer;
+        else dirty_ |= dmc_.clock_timer();
     }
     if (triangle_.timer) --triangle_.timer;
     else dirty_ |= triangle_.clock_timer();
-    if (dmc_.timer) --dmc_.timer;
-    else dirty_ |= dmc_.clock_timer();
-    if (!dmc_.buffer_full && dmc_.remaining) dmc_.dma_request = true;
+    if (dmc_.load_delay) {
+        if (--dmc_.load_delay == 0 && !dmc_.buffer_full && dmc_.remaining) dmc_.dma_request = true;
+    } else if (!dmc_.buffer_full && dmc_.remaining) {
+        dmc_.dma_request = true;   // a "reload" DMA: halts on the next (put) cycle
+    }
 
     if (settle_) {
         settle_ = false;
