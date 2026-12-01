@@ -231,16 +231,26 @@ private:
 // don't clock it: the garbage nametable reads between sprite fetches, and,
 // with the background at $1000, dots 337-4 between a line's prefetch and
 // its first tile. mmc3_test_2/4-scanline_timing checks the latter.
+//
+// MMC6 (HKROM, StarTropics and its sequel; NES 2.0 submapper 1) is an MMC3
+// with the MMC3A's IRQ and 1 KB of RAM inside the chip instead of 8 KB on
+// the board: two 512-byte halves at $7000-$73FF, mirrored to $7FFF, with
+// $6000-$6FFF open bus. Bit 5 of $8000 enables the RAM; $A001, writable
+// only while it's enabled, lets each half be read (bits 5 low, 7 high) and
+// written (4, 6). A half can be written only while it's readable too. With
+// neither half readable the area is open bus; with one, the other reads 0.
 class Mmc3 final : public Mapper {
 public:
-    explicit Mmc3(const Cartridge& cart)
+    Mmc3(const Cartridge& cart, bool mmc6)
         : Mapper(cart),
-          alt_irq_(cart.nes2 && cart.submapper == 4),
-          // iNES 1.0 headers can't tell MMC3 from MMC6 (StarTropics), whose
-          // RAM protect bits differ; leave RAM open there, as most
-          // emulators do. NES 2.0 submapper 0 gets real $A001 behaviour.
+          mmc6_(mmc6),
+          alt_irq_(mmc6 || (cart.nes2 && cart.submapper == 4)),
+          // iNES 1.0 headers can't tell MMC3 from MMC6 unless we know the
+          // game; leave RAM open there, as most emulators do. NES 2.0
+          // submapper 0 gets real $A001 behaviour.
           ram_protect_(cart.nes2 && cart.submapper == 0) {
-        if (prg_ram_.empty()) prg_ram_.assign(8192, 0);
+        if (mmc6_) prg_ram_.assign(1024, 0);
+        else if (prg_ram_.empty()) prg_ram_.assign(8192, 0);
         prg_banks_ = unsigned(prg_.size() / 0x2000);
         chr_banks_ = unsigned(chr_.size() / 0x400);
         if (!prg_banks_) prg_banks_ = 1;
@@ -249,6 +259,14 @@ public:
 
     uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
         if (addr >= 0x8000) return prg_[prg_physical(addr)];
+        if (mmc6_) {
+            if (addr < 0x7000 || !mmc6_ram_on_) return open_bus;
+            const bool high = addr & 0x200;
+            const bool lo_read = mmc6_perm_ & 0x20, hi_read = mmc6_perm_ & 0x80;
+            if (!lo_read && !hi_read) return open_bus;
+            if (!(high ? hi_read : lo_read)) return 0;
+            return prg_ram_[addr & 0x3FF];
+        }
         if (addr >= 0x6000) {
             if (ram_protect_ && !ram_enabled_) return open_bus;
             return prg_ram_[(addr - 0x6000) % prg_ram_.size()];
@@ -257,6 +275,7 @@ public:
     }
     uint8_t cpu_peek(uint16_t addr) override {
         if (addr >= 0x8000) return prg_[prg_physical(addr)];
+        if (mmc6_) return addr >= 0x7000 ? prg_ram_[addr & 0x3FF] : 0;
         if (addr >= 0x6000) return prg_ram_[(addr - 0x6000) % prg_ram_.size()];
         return 0;
     }
@@ -264,6 +283,13 @@ public:
     void cpu_write(uint16_t addr, uint8_t v) override {
         if (addr < 0x6000) return;
         if (addr < 0x8000) {
+            if (mmc6_) {
+                if (addr < 0x7000 || !mmc6_ram_on_) return;
+                // Read and write enable of the half: bits 5+4 or 7+6.
+                const uint8_t need = (addr & 0x200) ? 0xC0 : 0x30;
+                if ((mmc6_perm_ & need) == need) prg_ram_[addr & 0x3FF] = v;
+                return;
+            }
             if (!ram_protect_ || (ram_enabled_ && !ram_write_protect_))
                 prg_ram_[(addr - 0x6000) % prg_ram_.size()] = v;
             return;
@@ -271,11 +297,20 @@ public:
         const bool odd = addr & 1;
         switch (addr & 0xE000) {
         case 0x8000:
-            if (odd) regs_[select_ & 7] = v;
-            else select_ = v;
+            if (odd) {
+                regs_[select_ & 7] = v;
+            } else {
+                select_ = v;
+                if (mmc6_) {
+                    mmc6_ram_on_ = v & 0x20;
+                    if (!mmc6_ram_on_) mmc6_perm_ = 0;
+                }
+            }
             break;
         case 0xA000:
-            if (odd) {
+            if (odd && mmc6_) {
+                if (mmc6_ram_on_) mmc6_perm_ = v & 0xF0;
+            } else if (odd) {
                 ram_enabled_ = v & 0x80;
                 ram_write_protect_ = v & 0x40;
             } else if (mirroring_ != Mirroring::FourScreen) {
@@ -357,6 +392,7 @@ private:
         reload_ = false;
     }
 
+    const bool mmc6_;
     const bool alt_irq_;
     const bool ram_protect_;
     unsigned prg_banks_ = 1, chr_banks_ = 1;
@@ -364,12 +400,39 @@ private:
     uint8_t select_ = 0;
     uint8_t regs_[8] = {0, 2, 4, 5, 6, 7, 0, 1};
     bool ram_enabled_ = true, ram_write_protect_ = false;
+    bool mmc6_ram_on_ = false;
+    uint8_t mmc6_perm_ = 0;
 
     uint8_t latch_ = 0, counter_ = 0;
     bool reload_ = false, irq_enabled_ = false, irq_ = false;
     bool a12_ = false;
     uint64_t a12_low_since_ = 0;
 };
+
+uint32_t crc32(const std::vector<uint8_t>& data) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint8_t b : data) {
+        crc ^= b;
+        for (int i = 0; i < 8; ++i) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1)));
+    }
+    return ~crc;
+}
+
+// MMC6 boards: NES 2.0 says so with submapper 1. iNES 1.0 can't, so the
+// two MMC6 games are known by their PRG ROM's CRC32. Hacks of them don't
+// match and run as MMC3 with open 8 KB RAM, which they get on with too.
+bool is_mmc6(const Cartridge& cart) {
+    if (cart.nes2) return cart.submapper == 1;
+    if (cart.prg.size() != 256 * 1024) return false;
+    switch (crc32(cart.prg)) {
+    case 0xBEB88304:   // StarTropics (USA)
+    case 0xAC74DD5C:   // StarTropics (Europe)
+    case 0x80FB117E:   // Zoda's Revenge: StarTropics II (USA)
+        return true;
+    default:
+        return false;
+    }
+}
 
 }  // namespace
 
@@ -379,7 +442,7 @@ std::unique_ptr<Mapper> create_mapper(const Cartridge& cart, std::string& error)
     case 1: return std::make_unique<Mmc1>(cart);
     case 2: return std::make_unique<Uxrom>(cart);
     case 3: return std::make_unique<Cnrom>(cart);
-    case 4: return std::make_unique<Mmc3>(cart);
+    case 4: return std::make_unique<Mmc3>(cart, is_mmc6(cart));
     default:
         error = "mapper " + std::to_string(cart.mapper) + " is not supported yet";
         return nullptr;
