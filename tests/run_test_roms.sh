@@ -48,6 +48,14 @@ roms=(
   cpu_interrupts_v2/rom_singles/5-branch_delays_irq.nes
   sprdma_and_dmc_dma/sprdma_and_dmc_dma.nes
   sprdma_and_dmc_dma/sprdma_and_dmc_dma_512.nes
+  mmc3_test_2/rom_singles/1-clocking.nes
+  mmc3_test_2/rom_singles/2-details.nes
+  mmc3_test_2/rom_singles/3-A12_clocking.nes
+  mmc3_test_2/rom_singles/4-scanline_timing.nes
+  mmc3_test_2/rom_singles/5-MMC3.nes
+  # 6-MMC3_alt is left out: it tests the MMC3A's IRQ, which only an NES 2.0
+  # header (submapper 4) selects, and this ROM's iNES header can't. It
+  # passes when re-headed that way.
 )
 # Tests that show their result on screen instead of at $6000 (older ones,
 # and CNROM ones, which have no RAM there).

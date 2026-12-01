@@ -70,6 +70,7 @@ public:
 private:
     uint8_t bus_read(uint16_t addr);
     void bus_write(uint16_t addr, uint8_t v);
+    void idle_bus();
     uint8_t& palette_entry(uint16_t addr);
     uint8_t latch() const;
     void refresh_latch(uint8_t v, uint8_t bits);
@@ -114,6 +115,7 @@ private:
     // Timing.
     int scanline_ = 0, dot_ = 0;
     uint64_t frame_ = 0;
+    uint64_t dots_ = 0;   // every dot stepped, never reset (mappers time A12 with it)
     bool odd_frame_ = false;
     bool skip_dot_ = false;
     bool suppress_vblank_ = false;

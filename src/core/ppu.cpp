@@ -91,7 +91,7 @@ uint8_t& Ppu::palette_entry(uint16_t addr) { return palette_[fold_palette(addr)]
 
 uint8_t Ppu::bus_read(uint16_t addr) {
     addr &= 0x3FFF;
-    mapper_->ppu_address(addr);
+    mapper_->ppu_address(addr, dots_);
     if (addr < 0x2000) return mapper_->chr_read(addr);
     const unsigned page = mapper_->nt_page((addr >> 10) & 3);
     return vram_[page * 0x400 + (addr & 0x3FF)];
@@ -99,7 +99,7 @@ uint8_t Ppu::bus_read(uint16_t addr) {
 
 void Ppu::bus_write(uint16_t addr, uint8_t v) {
     addr &= 0x3FFF;
-    mapper_->ppu_address(addr);
+    mapper_->ppu_address(addr, dots_);
     if (addr < 0x2000) {
         mapper_->chr_write(addr, v);
     } else if (addr < 0x3F00) {
@@ -111,6 +111,14 @@ void Ppu::bus_write(uint16_t addr, uint8_t v) {
         ++palette_version_;
         log_event(FrameLog::kEventPalette, uint32_t(entry) << 8 | (v & 0x3F));
     }
+}
+
+// Outside rendering the PPU leaves v on its address bus, so moving v (a
+// $2006 write, a $2007 increment) is a bus access mappers see: MMC3 games
+// clock its counter by toggling A12 this way.
+void Ppu::idle_bus() {
+    const bool fetching = rendering() && (scanline_ < 240 || scanline_ == 261);
+    if (!fetching) mapper_->ppu_address(v_ & 0x3FFF, dots_);
 }
 
 // --- CPU registers -----------------------------------------------------------
@@ -148,6 +156,7 @@ uint8_t Ppu::read_register(uint16_t addr) {
         const bool palette = (v_ & 0x3FFF) >= 0x3F00;
         v_ = uint16_t((v_ + ((ctrl_ & 0x04) ? 32 : 1)) & 0x7FFF);
         log_v_change();
+        idle_bus();
         refresh_latch(r, palette ? 0x3F : 0xFF);
         return r;
     }
@@ -201,6 +210,7 @@ void Ppu::write_register(uint16_t addr, uint8_t v) {
             t_ = uint16_t((t_ & 0xFF00) | v);
             v_ = t_;
             log_v_change();
+            idle_bus();
         }
         w_ = !w_;
         break;
@@ -208,6 +218,7 @@ void Ppu::write_register(uint16_t addr, uint8_t v) {
         bus_write(v_, v);
         v_ = uint16_t((v_ + ((ctrl_ & 0x04) ? 32 : 1)) & 0x7FFF);
         log_v_change();
+        idle_bus();
         break;
     default: break;
     }
@@ -548,6 +559,7 @@ void Ppu::log_frame_end() {
 // --- Timing --------------------------------------------------------------------
 
 void Ppu::step() {
+    ++dots_;
     const bool visible = scanline_ < 240;
     const bool prerender = scanline_ == 261;
 

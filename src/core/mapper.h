@@ -36,8 +36,9 @@ public:
     // four-screen boards.
     virtual unsigned nt_page(unsigned quadrant) const;
 
-    // Every PPU bus address (MMC3 watches A12; MMC2/MMC4 latch on tiles).
-    virtual void ppu_address(uint16_t) {}
+    // Every PPU bus address (MMC3 watches A12; MMC2/MMC4 latch on tiles),
+    // with the PPU's running dot count, for boards that time the bus.
+    virtual void ppu_address(uint16_t /*addr*/, uint64_t /*dot*/) {}
     // Once per CPU cycle, for boards with cycle-counting IRQs.
     virtual void cpu_cycle() {}
     virtual bool irq() const { return false; }
