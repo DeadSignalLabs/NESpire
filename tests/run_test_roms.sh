@@ -53,6 +53,14 @@ roms=(
   mmc3_test_2/rom_singles/3-A12_clocking.nes
   mmc3_test_2/rom_singles/4-scanline_timing.nes
   mmc3_test_2/rom_singles/5-MMC3.nes
+  # Multi-test bundles: the same tests on MMC1 boards, bank-switching
+  # between them.
+  instr_test-v5/all_instrs.nes
+  instr_misc/instr_misc.nes
+  instr_timing/instr_timing.nes
+  apu_test/apu_test.nes
+  cpu_interrupts_v2/cpu_interrupts.nes
+  ppu_vbl_nmi/ppu_vbl_nmi.nes
   # 6-MMC3_alt is left out: it tests the MMC3A's IRQ, which only an NES 2.0
   # header (submapper 4) selects, and this ROM's iNES header can't. It
   # passes when re-headed that way.
@@ -84,6 +92,7 @@ screen_roms=(
   dmc_dma_during_read4/dma_4016_read.nes
   dmc_dma_during_read4/double_2007_read.nes
   dmc_dma_during_read4/read_write_2007.nes
+  240pee/240pee.nes
 )
 
 if [ "${1:-}" = "--list" ]; then

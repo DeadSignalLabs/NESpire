@@ -65,6 +65,158 @@ private:
     uint8_t bank_ = 0;
 };
 
+// Mapper 2: UxROM. A switchable 16 KB PRG bank at $8000, the last bank
+// fixed at $C000, 8 KB of CHR (usually RAM). UNROM boards have bus
+// conflicts, but only NES 2.0 submapper 2 says so; others (UOROM, and most
+// emulators for iNES 1.0) don't AND the write.
+class Uxrom final : public Mapper {
+public:
+    explicit Uxrom(const Cartridge& cart)
+        : Mapper(cart), bus_conflicts_(cart.nes2 && cart.submapper == 2) {
+        banks_ = unsigned(prg_.size() / 0x4000);
+        if (!banks_) banks_ = 1;
+    }
+
+    uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
+        if (addr >= 0xC000) return prg_[size_t(banks_ - 1) * 0x4000 + (addr & 0x3FFF)];
+        if (addr >= 0x8000) return prg_[size_t(bank_ % banks_) * 0x4000 + (addr & 0x3FFF)];
+        return open_bus;
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) return;
+        if (bus_conflicts_) v &= cpu_read(addr, 0);
+        bank_ = v;
+    }
+
+private:
+    const bool bus_conflicts_;
+    unsigned banks_ = 1;
+    uint8_t bank_ = 0;
+};
+
+// Mapper 1: MMC1 (SxROM boards). Registers are loaded through a 5-bit
+// serial port: five writes to $8000-$FFFF, bit 0 each, and the fifth's
+// address picks the register. A write with bit 7 set resets the port and
+// sets PRG mode 3. Follows the NESdev wiki's "MMC1" page.
+//
+//   control $8000: mirroring (bits 0-1: one-screen low/high, vertical,
+//                  horizontal), PRG mode (2-3), CHR mode (4: 4 KB banks)
+//   CHR 0   $A000, CHR 1 $C000: 4 KB banks (8 KB mode uses CHR 0, bit 0
+//                  ignored). On SUROM/SOROM/SXROM boards the upper bits of
+//                  CHR 0 also pick the 256 KB PRG half and the PRG RAM bank.
+//   PRG     $E000: bank (bits 0-3, 32 KB mode ignores bit 0), bit 4
+//                  disables PRG RAM (MMC1B and later).
+//
+// The serial port ignores a write on the cycle right after another: the
+// double write of read-modify-write instructions only counts once (Bill &
+// Ted's Excellent Adventure resets the port with INC and relies on it).
+class Mmc1 final : public Mapper {
+public:
+    explicit Mmc1(const Cartridge& cart) : Mapper(cart) {
+        if (prg_ram_.empty()) prg_ram_.assign(8192, 0);
+        prg_banks_ = unsigned(prg_.size() / 0x4000);
+        if (!prg_banks_) prg_banks_ = 1;
+        chr_banks_ = unsigned(chr_.size() / 0x1000);
+        if (!chr_banks_) chr_banks_ = 1;
+    }
+
+    uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
+        if (addr >= 0x8000) return prg_[prg_physical(addr)];
+        if (addr >= 0x6000) {
+            if (prg_reg_ & 0x10) return open_bus;   // RAM disabled
+            return prg_ram_[ram_offset(addr)];
+        }
+        return open_bus;
+    }
+    uint8_t cpu_peek(uint16_t addr) override {
+        if (addr >= 0x8000) return prg_[prg_physical(addr)];
+        if (addr >= 0x6000) return prg_ram_[ram_offset(addr)];
+        return 0;
+    }
+
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x6000) return;
+        if (addr < 0x8000) {
+            if (!(prg_reg_ & 0x10)) prg_ram_[ram_offset(addr)] = v;
+            return;
+        }
+        const bool back_to_back = cycles_ == last_write_ + 1;
+        last_write_ = cycles_;
+        if (back_to_back) return;
+        if (v & 0x80) {
+            shift_ = 0;
+            shift_count_ = 0;
+            control_ |= 0x0C;
+            return;
+        }
+        shift_ |= uint8_t((v & 1) << shift_count_);
+        if (++shift_count_ < 5) return;
+        switch (addr & 0xE000) {
+        case 0x8000: control_ = shift_; break;
+        case 0xA000: chr0_ = shift_; break;
+        case 0xC000: chr1_ = shift_; break;
+        default: prg_reg_ = shift_; break;
+        }
+        shift_ = 0;
+        shift_count_ = 0;
+    }
+    void cpu_cycle() override { ++cycles_; }
+
+    uint8_t chr_read(uint16_t addr) override { return chr_[chr_physical(addr)]; }
+    void chr_write(uint16_t addr, uint8_t v) override {
+        if (chr_is_ram_) chr_[chr_physical(addr)] = v;
+    }
+    uint32_t chr_physical(uint16_t addr) const override {
+        addr &= 0x1FFF;
+        unsigned bank;
+        if (control_ & 0x10) bank = (addr & 0x1000) ? chr1_ : chr0_;
+        else bank = (chr0_ & 0x1E) | (addr >> 12);
+        return uint32_t((bank % chr_banks_) * 0x1000 + (addr & 0x0FFF));
+    }
+
+    unsigned nt_page(unsigned quadrant) const override {
+        switch (control_ & 3) {
+        case 0: return 0;
+        case 1: return 1;
+        case 2: return quadrant & 1;   // vertical
+        default: return quadrant >> 1; // horizontal
+        }
+    }
+
+private:
+    uint32_t prg_physical(uint16_t addr) const {
+        // SUROM/SXROM (512 KB): bit 4 of CHR 0 picks the 256 KB half, for
+        // the fixed bank too.
+        const unsigned outer = prg_banks_ > 16 ? (chr0_ & 0x10) : 0;
+        const unsigned last = (prg_banks_ > 16 ? 15 : prg_banks_ - 1) | outer;
+        const unsigned reg = (prg_reg_ & 0x0F) | outer;
+        unsigned bank;
+        switch ((control_ >> 2) & 3) {
+        case 0:
+        case 1: bank = (reg & ~1u) | ((addr >> 14) & 1); break;   // 32 KB
+        case 2: bank = addr < 0xC000 ? outer : reg; break;       // $8000 fixed to first
+        default: bank = addr < 0xC000 ? reg : last; break;       // $C000 fixed to last
+        }
+        return uint32_t((bank % prg_banks_) * 0x4000 + (addr & 0x3FFF));
+    }
+
+    // 16 KB (SOROM) and 32 KB (SXROM) PRG RAM is banked by CHR 0 bits 3
+    // and 2-3.
+    size_t ram_offset(uint16_t addr) const {
+        const size_t pages = prg_ram_.size() / 0x2000;
+        size_t page = 0;
+        if (pages >= 4) page = (chr0_ >> 2) & 3;
+        else if (pages == 2) page = (chr0_ >> 3) & 1;
+        return (page * 0x2000 + (addr & 0x1FFF)) % prg_ram_.size();
+    }
+
+    unsigned prg_banks_ = 1, chr_banks_ = 1;
+    uint8_t shift_ = 0, shift_count_ = 0;
+    uint8_t control_ = 0x0C;   // PRG mode 3 at power-on
+    uint8_t chr0_ = 0, chr1_ = 0, prg_reg_ = 0;
+    uint64_t cycles_ = 0, last_write_ = ~uint64_t(0) - 1;
+};
+
 // Mapper 4: MMC3 (TxROM boards). 8 KB PRG banks, 1-2 KB CHR banks, switchable
 // mirroring, 8 KB PRG RAM, and a scanline counter clocked by rising edges of
 // PPU A12. Follows the NESdev wiki's "MMC3" page.
@@ -224,6 +376,8 @@ private:
 std::unique_ptr<Mapper> create_mapper(const Cartridge& cart, std::string& error) {
     switch (cart.mapper) {
     case 0: return std::make_unique<Nrom>(cart);
+    case 1: return std::make_unique<Mmc1>(cart);
+    case 2: return std::make_unique<Uxrom>(cart);
     case 3: return std::make_unique<Cnrom>(cart);
     case 4: return std::make_unique<Mmc3>(cart);
     default:
