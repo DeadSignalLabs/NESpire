@@ -16,6 +16,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "core/state.h"
+
 namespace nespire {
 
 class Apu {
@@ -46,6 +48,10 @@ public:
     // Appends the samples finished so far (mono, signed 16-bit, 44100 Hz).
     // Call once per frame or so; if nobody calls it, old samples are dropped.
     void take_samples(std::vector<int16_t>& out);
+
+    // Everything, including the resampler, so audio after a load carries
+    // on exactly as it would have.
+    void serialize(State& s);
 
 private:
     struct Length {

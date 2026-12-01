@@ -120,6 +120,27 @@ for rom in "${roms[@]}"; do
     printf '%s\n' "$out" | sed 's/^/     /'
   fi
 done
+# Save states: one ROM per board. Save, run on, load (also on a freshly
+# powered-on console) and replay; everything must come out the same.
+state_roms=(
+  instr_test-v5/rom_singles/01-basics.nes         # NROM
+  apu_test/apu_test.nes                           # MMC1
+  240pee/240pee.nes                               # UxROM
+  mmc3_test_2/rom_singles/4-scanline_timing.nes   # MMC3, mid-IRQ test
+  dmc_dma_during_read4/dma_2007_read.nes          # DMC DMA in flight
+)
+for rom in "${state_roms[@]}"; do
+  [ -f "$dir/$rom" ] || continue
+  out="$("$bin" "$dir/$rom" --state-check 137 2>&1)"
+  if [ $? -eq 0 ]; then
+    pass=$((pass + 1))
+    echo "PASS state $rom"
+  else
+    fail=$((fail + 1))
+    echo "FAIL state $rom"
+    printf '%s\n' "$out" | sed 's/^/     /'
+  fi
+done
 for rom in "${screen_roms[@]}"; do
   [ -f "$dir/$rom" ] || continue
   "$bin" "$dir/$rom" --frames 1500 --ppm "$dir/${rom%.nes}.ppm" >/dev/null 2>&1

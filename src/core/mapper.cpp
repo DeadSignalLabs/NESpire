@@ -11,6 +11,11 @@ Mapper::Mapper(const Cartridge& cart)
     prg_ram_.assign(cart.prg_ram_size, 0);
 }
 
+void Mapper::serialize(State& s) {
+    s(prg_ram_)(mirroring_);
+    if (chr_is_ram_) s(chr_);
+}
+
 unsigned Mapper::nt_page(unsigned quadrant) const {
     switch (mirroring_) {
     case Mirroring::Horizontal: return quadrant >> 1;   // $2000=$2400, $2800=$2C00
@@ -61,6 +66,11 @@ public:
         return uint32_t((size_t(bank_) * 0x2000 + (addr & 0x1FFF)) % chr_.size());
     }
 
+    void serialize(State& s) override {
+        Mapper::serialize(s);
+        s(bank_);
+    }
+
 private:
     uint8_t bank_ = 0;
 };
@@ -86,6 +96,11 @@ public:
         if (addr < 0x8000) return;
         if (bus_conflicts_) v &= cpu_read(addr, 0);
         bank_ = v;
+    }
+
+    void serialize(State& s) override {
+        Mapper::serialize(s);
+        s(bank_);
     }
 
 private:
@@ -181,6 +196,11 @@ public:
         case 2: return quadrant & 1;   // vertical
         default: return quadrant >> 1; // horizontal
         }
+    }
+
+    void serialize(State& s) override {
+        Mapper::serialize(s);
+        s(shift_)(shift_count_)(control_)(chr0_)(chr1_)(prg_reg_)(cycles_)(last_write_);
     }
 
 private:
@@ -361,6 +381,12 @@ public:
         a12_ = a12;
     }
     bool irq() const override { return irq_; }
+
+    void serialize(State& s) override {
+        Mapper::serialize(s);
+        s(select_)(regs_)(ram_enabled_)(ram_write_protect_)(mmc6_ram_on_)(mmc6_perm_)(latch_)
+         (counter_)(reload_)(irq_enabled_)(irq_)(a12_)(a12_low_since_);
+    }
 
 private:
     // PPU dots A12 must stay low before a rise clocks the counter (as

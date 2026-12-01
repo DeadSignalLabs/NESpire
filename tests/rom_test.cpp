@@ -8,6 +8,10 @@
 //   rom_test <rom.nes> --frames N --wav out.wav
 //                                         run N frames and save the audio
 //                                         (mono, 16-bit, 44100 Hz)
+//   rom_test <rom.nes> --state-check N    save a state after N frames, run
+//                                         240 more, load it and run them
+//                                         again: video, audio, RAM and the
+//                                         next state must match exactly
 //
 // blargg's test ROMs write $DE $B0 $61 to $6001-$6003, then a status byte at
 // $6000 ($80 running, $81 "press reset", below $80 the result, 0 = pass) and
@@ -18,6 +22,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/cartridge.h"
@@ -51,6 +56,94 @@ std::string message(Console& nes) {
         text += c;
     }
     return text;
+}
+
+// FNV-1a, over everything a state must reproduce.
+struct Hash {
+    uint64_t h = 1469598103934665603ull;
+    void add(const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+    }
+};
+
+uint64_t run_and_hash(Console& nes, long from, long count, const std::vector<std::pair<long, uint8_t>>& presses) {
+    Hash hash;
+    std::vector<int16_t> audio;
+    for (long f = from; f < from + count; ++f) {
+        for (const auto& p : presses)
+            if (p.first == f) nes.set_buttons(0, p.second);
+        nes.run_frame();
+        hash.add(nes.ppu().framebuffer(), sizeof(uint16_t) * Ppu::kWidth * Ppu::kHeight);
+        audio.clear();
+        nes.take_audio(audio);
+        hash.add(audio.data(), audio.size() * sizeof(int16_t));
+        hash.add(nes.ram().data(), nes.ram().size());
+        hash.add(nes.mapper()->prg_ram().data(), nes.mapper()->prg_ram().size());
+    }
+    const std::vector<uint8_t> after = nes.save_state();
+    hash.add(after.data(), after.size());
+    return hash.h;
+}
+
+int state_check(Console& nes, const Cartridge& cart, long frames,
+                const std::vector<std::pair<long, uint8_t>>& presses) {
+    constexpr long kReplay = 240;
+    run_and_hash(nes, 0, frames, presses);
+    const std::vector<uint8_t> state = nes.save_state();
+    if (state.size() != nes.state_size()) {
+        std::printf("state_size() %zu but the state is %zu bytes\n", nes.state_size(), state.size());
+        return 1;
+    }
+    const uint64_t first = run_and_hash(nes, frames, kReplay, presses);
+
+    // A damaged state must be refused and change nothing.
+    const std::vector<uint8_t> current = nes.save_state();
+    std::vector<uint8_t> bad = state;
+    bad[4] ^= 0xFF;   // version
+    if (nes.load_state(bad.data(), bad.size()) || nes.save_state() != current) {
+        std::printf("a state with a bad version was not refused cleanly\n");
+        return 1;
+    }
+    bad = state;
+    bad.resize(bad.size() / 2);
+    if (nes.load_state(bad.data(), bad.size()) || nes.save_state() != current) {
+        std::printf("a truncated state was not refused cleanly\n");
+        return 1;
+    }
+
+    if (!nes.load_state(state.data(), state.size())) {
+        std::printf("load_state refused its own state\n");
+        return 1;
+    }
+    if (nes.save_state() != state) {
+        std::printf("saving right after loading gives a different state\n");
+        return 1;
+    }
+    const uint64_t second = run_and_hash(nes, frames, kReplay, presses);
+    if (first != second) {
+        std::printf("replay after loading differs (%016llx vs %016llx)\n",
+                    (unsigned long long)first, (unsigned long long)second);
+        return 1;
+    }
+
+    // And on a console just powered on, as when a state is loaded at
+    // start-up: any field left out of the state shows up here.
+    Console fresh;
+    std::string error;
+    if (!fresh.load(cart, error) || !fresh.load_state(state.data(), state.size()) ||
+        fresh.save_state() != state) {
+        std::printf("a freshly powered-on console didn't take the state\n");
+        return 1;
+    }
+    const uint64_t third = run_and_hash(fresh, frames, kReplay, presses);
+    if (third != first) {
+        std::printf("replay on a fresh console differs (%016llx vs %016llx)\n",
+                    (unsigned long long)first, (unsigned long long)third);
+        return 1;
+    }
+    std::printf("state ok: %zu bytes, %ld frames replayed identically\n", state.size(), kReplay);
+    return 0;
 }
 
 bool write_wav(const std::vector<int16_t>& samples, const char* path) {
@@ -91,6 +184,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     long frames = -1;
+    long state_frames = -1;
     const char* ppm = nullptr;
     const char* wav = nullptr;
     int align = -1;
@@ -101,6 +195,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--ppm")) ppm = argv[i + 1];
         else if (!std::strcmp(argv[i], "--wav")) wav = argv[i + 1];
         else if (!std::strcmp(argv[i], "--align")) align = std::atoi(argv[i + 1]);
+        else if (!std::strcmp(argv[i], "--state-check")) state_frames = std::atol(argv[i + 1]);
         else if (!std::strcmp(argv[i], "--buttons")) {
             // HEX@FRAME: hold these buttons from that frame on.
             unsigned b = 0;
@@ -125,6 +220,12 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (align >= 0) nes.ppu_dots_before_access = align;
+
+    if (state_frames >= 0) {
+        std::vector<std::pair<long, uint8_t>> held;
+        for (const Press& p : presses) held.push_back({p.frame, p.buttons});
+        return state_check(nes, cart, state_frames, held);
+    }
 
     if (frames >= 0) {
         std::vector<int16_t> audio;

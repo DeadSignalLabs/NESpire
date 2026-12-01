@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "core/cartridge.h"
+#include "core/state.h"
 
 namespace nespire {
 
@@ -42,6 +43,9 @@ public:
     // Once per CPU cycle, for boards with cycle-counting IRQs.
     virtual void cpu_cycle() {}
     virtual bool irq() const { return false; }
+
+    // Board registers and RAM. Overrides call the base first.
+    virtual void serialize(State& s);
 
     std::vector<uint8_t>& prg_ram() { return prg_ram_; }
     bool battery() const { return battery_; }

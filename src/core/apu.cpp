@@ -546,4 +546,34 @@ void Apu::flush(std::vector<int16_t>* out) {
 
 void Apu::take_samples(std::vector<int16_t>& out) { flush(&out); }
 
+void Apu::serialize(State& s) {
+    auto length = [&](Length& l) {
+        s(l.counter)(l.halt)(l.enabled)(l.reload)(l.before_reload)(l.new_halt);
+    };
+    auto envelope = [&](Envelope& e) {
+        s(e.start)(e.loop)(e.constant)(e.volume)(e.divider)(e.decay);
+    };
+    for (Pulse& p : pulse_) {
+        s(p.ones_complement)(p.duty)(p.step)(p.period)(p.timer)(p.sweep_enabled)
+         (p.sweep_negate)(p.sweep_reload)(p.sweep_period)(p.sweep_shift)(p.sweep_divider);
+        envelope(p.env);
+        length(p.len);
+    }
+    Triangle& t = triangle_;
+    s(t.period)(t.timer)(t.step)(t.control)(t.linear_reload_flag)(t.linear_reload)(t.linear);
+    length(t.len);
+    Noise& n = noise_;
+    s(n.mode)(n.period)(n.timer)(n.lfsr);
+    envelope(n.env);
+    length(n.len);
+    Dmc& d = dmc_;
+    s(d.irq_enabled)(d.loop)(d.period)(d.timer)(d.level)(d.sample_address)(d.sample_length)
+     (d.address)(d.remaining)(d.buffer)(d.buffer_full)(d.shift)(d.bits)(d.silent)(d.irq)
+     (d.dma_request)(d.load_delay);
+
+    s(cycle_)(mode5_)(irq_inhibit_)(frame_irq_)(frame_cycle_)(fc_next_)(fc_write_delay_)
+     (fc_pending_)(dirty_)(settle_);
+    s(mix_key_)(level_)(time_base_)(cycle_base_)(buf_)(integrator_)(hp_prev_in_)(hp_prev_out_);
+}
+
 }  // namespace nespire

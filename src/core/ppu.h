@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "core/frame_log.h"
+#include "core/state.h"
 
 namespace nespire {
 
@@ -62,6 +63,11 @@ public:
     const FrameLog& frame_log() const { return logs_[done_]; }
     // True if the last finished frame was drawn in full into framebuffer().
     bool frame_drawn() const { return drawn_; }
+
+    // Emulation state only: not the outputs' settings, the framebuffer or
+    // finished logs. States are taken between frames, where a log in
+    // progress has nothing in it yet.
+    void serialize(State& s);
 
     int scanline() const { return scanline_; }
     int dot() const { return dot_; }

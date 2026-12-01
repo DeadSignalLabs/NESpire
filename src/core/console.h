@@ -49,6 +49,13 @@ public:
     // Read without side effects (no register reads), for tests and debuggers.
     uint8_t peek(uint16_t addr);
     uint64_t cycles() const { return cycles_; }
+
+    // Save states, taken between frames (after run_frame()). load_state()
+    // leaves the console as it was if the state is damaged or from another
+    // game's board.
+    std::vector<uint8_t> save_state();
+    size_t state_size();
+    bool load_state(const uint8_t* data, size_t size);
     // For choosing the PPU's outputs (drawing, frame log).
     Ppu& ppu() { return ppu_; }
 
@@ -81,6 +88,8 @@ private:
     bool pad_read_[2]{};
     bool pad_pending_ = false;   // either of the above
     void clock_pads(uint16_t addr);
+    void serialize(State& s);
+    uint32_t state_tag_ = 0;   // identifies the board a state belongs to
 
     // DMA unit (OAM and DMC). It can only halt the CPU on a read cycle.
     bool dma_halt_ = false;     // a halt cycle is still needed

@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include "chips/m6502.h"
+#include "core/state.h"
 
 namespace nespire {
 
@@ -43,6 +44,8 @@ public:
     uint8_t s() { return m6502_s(&cpu_); }
     uint8_t p() { return m6502_p(&cpu_); }
     void set_registers(uint8_t a, uint8_t x, uint8_t y, uint8_t s, uint8_t p);
+
+    void serialize(State& s);
 
 private:
     m6502_t cpu_{};

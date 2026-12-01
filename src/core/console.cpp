@@ -5,6 +5,8 @@ namespace nespire {
 bool Console::load(const Cartridge& cart, std::string& error) {
     mapper_ = create_mapper(cart, error);
     if (!mapper_) return false;
+    state_tag_ = uint32_t(cart.mapper) | uint32_t(cart.submapper) << 12 |
+                 uint32_t(cart.prg.size() / 0x4000) << 16;
     ppu_.attach(mapper_.get());
     power();
     return true;
@@ -195,6 +197,46 @@ void Console::write(uint16_t addr, uint8_t v) {
     } else if (addr >= 0x4020) {
         mapper_->cpu_write(addr, v);
     }
+}
+
+// --- Save states ---------------------------------------------------------------
+
+void Console::serialize(State& s) {
+    s.header(state_tag_);
+    cpu_.serialize(s);
+    ppu_.serialize(s);
+    apu_.serialize(s);
+    mapper_->serialize(s);
+    s(ram_)(open_bus_)(buttons_)(shift_)(strobe_)(pad_read_)(pad_pending_);
+    s(dma_halt_)(dmc_dummy_)(dmc_dma_)(oam_dma_)(oam_count_)(oam_value_)(dma_page_)(cycles_);
+}
+
+std::vector<uint8_t> Console::save_state() {
+    std::vector<uint8_t> out;
+    if (!mapper_) return out;
+    State s = State::saver(out);
+    serialize(s);
+    return out;
+}
+
+size_t Console::state_size() {
+    if (!mapper_) return 0;
+    State s = State::counter();
+    serialize(s);
+    return s.size();
+}
+
+bool Console::load_state(const uint8_t* data, size_t size) {
+    if (!mapper_) return false;
+    // A load that fails part way has already changed some fields, so keep
+    // a copy to put back.
+    const std::vector<uint8_t> before = save_state();
+    State s = State::loader(data, size);
+    serialize(s);
+    if (s.ok()) return true;   // frontends may pass a padded buffer
+    State undo = State::loader(before.data(), before.size());
+    serialize(undo);
+    return false;
 }
 
 }  // namespace nespire

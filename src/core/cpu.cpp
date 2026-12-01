@@ -46,4 +46,13 @@ void Cpu::set_registers(uint8_t a, uint8_t x, uint8_t y, uint8_t s, uint8_t p) {
     m6502_set_p(&cpu_, p | M6502_BF | M6502_XF);
 }
 
+// m6502_t's fields except its 6510 port callbacks (pointers, unused here).
+void Cpu::serialize(State& s) {
+    m6502_t& c = cpu_;
+    s(c.IR)(c.PC)(c.AD)(c.A)(c.X)(c.Y)(c.S)(c.P)(c.PINS)(c.irq_pip)(c.nmi_pip)(c.brk_flags)
+     (c.bcd_enabled)(c.io_ddr)(c.io_inp)(c.io_out)(c.io_pins)(c.io_pullup)(c.io_floating)
+     (c.io_drive);
+    s(pins_);
+}
+
 }  // namespace nespire

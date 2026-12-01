@@ -382,9 +382,23 @@ RETRO_API void retro_run(void) {
         audio_batch_cb(audio_stereo.data(), audio_mono.size());
 }
 
-RETRO_API size_t retro_serialize_size(void) { return 0; }
-RETRO_API bool retro_serialize(void*, size_t) { return false; }
-RETRO_API bool retro_unserialize(const void*, size_t) { return false; }
+// Save states: the console's own (core/state.h). The size is fixed for a
+// game, which rewind and netplay rely on.
+RETRO_API size_t retro_serialize_size(void) { return loaded ? console.state_size() : 0; }
+RETRO_API bool retro_serialize(void* data, size_t size) {
+    if (!loaded) return false;
+    const std::vector<uint8_t> state = console.save_state();
+    if (state.size() > size) return false;
+    std::memcpy(data, state.data(), state.size());
+    std::memset(static_cast<uint8_t*>(data) + state.size(), 0, size - state.size());
+    return true;
+}
+RETRO_API bool retro_unserialize(const void* data, size_t size) {
+    if (!loaded) return false;
+    if (console.load_state(static_cast<const uint8_t*>(data), size)) return true;
+    log(RETRO_LOG_WARN, "save state rejected (damaged, or from another game or version)");
+    return false;
+}
 RETRO_API void retro_cheat_reset(void) {}
 RETRO_API void retro_cheat_set(unsigned, bool, const char*) {}
 RETRO_API void* retro_get_memory_data(unsigned id) {

@@ -121,6 +121,18 @@ void Ppu::idle_bus() {
     if (!fetching) mapper_->ppu_address(v_ & 0x3FFF, dots_);
 }
 
+void Ppu::serialize(State& s) {
+    s(ctrl_)(mask_)(vblank_)(sprite0_hit_)(overflow_)(overflow_dot_)(oam_addr_)(v_)(t_)(fine_x_)
+     (w_)(read_buffer_)(open_bus_)(latch_frame_);
+    s(scanline_)(dot_)(frame_)(dots_)(odd_frame_)(skip_dot_)(suppress_vblank_)(frame_ready_);
+    s(nt_byte_)(at_bits_)(pt_lo_)(pt_hi_)(bg_lo_)(bg_hi_)(at_lo_)(at_hi_);
+    s(next_)(cur_);
+    s(oam_)(palette_)(vram_);
+    s(draw_armed_)(log_armed_)(line_cpu_from_)(line_rendering_)(prefetch_on_)(prefetch_mixed_);
+    // The log tracks palette changes by version; a loaded palette is one.
+    if (s.loading()) ++palette_version_;
+}
+
 // --- CPU registers -----------------------------------------------------------
 
 uint8_t Ppu::read_register(uint16_t addr) {
