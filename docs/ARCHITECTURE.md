@@ -9,7 +9,7 @@ internal resolution, and user-written shader effects such as sprites
 casting drop shadows on the background.
 
 Status: design draft, partly built. Sections marked **Open** are not
-decided yet. Built so far: CPU, bus, timing/reference PPU, NROM, MMC1, UxROM, CNROM and MMC3,
+decided yet. Built so far: CPU, bus, timing/reference PPU, NROM, MMC1, UxROM, CNROM, MMC3 and AxROM,
 the frame log and the GPU compose pass (pass 1 below), which matches the
 reference PPU pixel for pixel. Passes 2-4 (rules, HD tiles, effects) and
 the G-buffer metadata are not built yet: compose writes colour only.

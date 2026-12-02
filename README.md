@@ -4,7 +4,7 @@ A NES emulator, built as a libretro core, whose PPU renders on the GPU
 through Vulkan, so that it can do HD tile packs and shader effects such as
 sprites casting drop shadows. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-Status: runs NROM (0), MMC1 (1), UxROM (2), CNROM (3) and MMC3 (4) games, with sound from
+Status: runs NROM (0), MMC1 (1), UxROM (2), CNROM (3), MMC3 (4) and AxROM (7) games, with sound from
 the APU (all five channels, 44100 Hz). With a Vulkan frontend, frames are
 drawn on the GPU by a compute shader from a log the PPU records, matching
 the cycle-accurate reference PPU pixel for pixel; without one, the

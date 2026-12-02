@@ -109,6 +109,43 @@ private:
     uint8_t bank_ = 0;
 };
 
+// Mapper 7: AxROM (ANROM, AN1ROM, AMROM, AOROM). Writes to $8000-$FFFF
+// pick a 32 KB PRG bank (bits 0-2, bit 3 on AOROM's 256 KB; masked by the
+// ROM size) and, with bit 4, which 1 KB CIRAM page all four nametables
+// share. 8 KB of CHR RAM. AMROM has bus conflicts, ANROM and AOROM don't;
+// NES 2.0 submapper 2 says so, submapper 1 and iNES 1.0 don't AND the
+// write (some AOROM games, such as Battletoads, rely on that).
+class Axrom final : public Mapper {
+public:
+    explicit Axrom(const Cartridge& cart)
+        : Mapper(cart), bus_conflicts_(cart.nes2 && cart.submapper == 2) {
+        banks_ = unsigned(prg_.size() / 0x8000);
+        if (!banks_) banks_ = 1;
+    }
+
+    uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
+        if (addr < 0x8000) return open_bus;
+        return prg_[(size_t((reg_ & 0x0F) % banks_) * 0x8000 + (addr & 0x7FFF)) % prg_.size()];
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) return;
+        if (bus_conflicts_) v &= cpu_read(addr, 0);
+        reg_ = v;
+    }
+
+    unsigned nt_page(unsigned /*quadrant*/) const override { return (reg_ >> 4) & 1; }
+
+    void serialize(State& s) override {
+        Mapper::serialize(s);
+        s(reg_);
+    }
+
+private:
+    const bool bus_conflicts_;
+    unsigned banks_ = 1;
+    uint8_t reg_ = 0;
+};
+
 // Mapper 1: MMC1 (SxROM boards). Registers are loaded through a 5-bit
 // serial port: five writes to $8000-$FFFF, bit 0 each, and the fifth's
 // address picks the register. A write with bit 7 set resets the port and
@@ -469,6 +506,7 @@ std::unique_ptr<Mapper> create_mapper(const Cartridge& cart, std::string& error)
     case 2: return std::make_unique<Uxrom>(cart);
     case 3: return std::make_unique<Cnrom>(cart);
     case 4: return std::make_unique<Mmc3>(cart, is_mmc6(cart));
+    case 7: return std::make_unique<Axrom>(cart);
     default:
         error = "mapper " + std::to_string(cart.mapper) + " is not supported yet";
         return nullptr;
