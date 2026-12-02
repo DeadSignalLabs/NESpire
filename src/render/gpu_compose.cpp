@@ -32,14 +32,17 @@ constexpr uint32_t kEventsAt = kLinesAt + FrameLog::kLines * FrameLog::kLineWord
 constexpr uint32_t kPalettesAt = kEventsAt + FrameLog::kMaxEvents;
 constexpr uint32_t kFallbackAt = kPalettesAt + FrameLog::kLines * FrameLog::kPaletteWords;
 constexpr uint32_t kHdRefsAt = kFallbackAt + FrameLog::kLines * FrameLog::kFallbackWords;
-constexpr uint32_t kBufferWords = kHdRefsAt + FrameLog::kLines * HdFrame::kLineRefs;
+// The frame's background list (HdFrame::backgrounds) follows the refs.
+constexpr uint32_t kHdBgAt = kHdRefsAt + FrameLog::kLines * HdFrame::kLineRefs;
+constexpr uint32_t kBufferWords = kHdBgAt + HdFrame::kBgSlots;
 constexpr uint32_t kNone = 0xFFFFFFFFu;
 
 // The HD passes' push constants; compose.comp reads the first five.
 struct Sections {
-    uint32_t lut, lines, events, palettes, fallback, hd_refs, scale, hd_cols, hd_rows, bg_table, bg[4], shadow;
+    uint32_t lut, lines, events, palettes, fallback, hd_refs, scale, hd_cols, hd_rows, bg_table, bg_count[4], shadow;
 };
 static_assert(HdFrame::kLineRefs == 41, "update compose_layers.comp");
+static_assert(HdFrame::kBgPerLayer == 10, "update compose_layers.comp");
 
 // compose.comp repeats these.
 static_assert(FrameLog::kLineWords == 86, "update compose.comp");
@@ -394,12 +397,14 @@ void GpuCompose::record(VkCommandBuffer cmd, uint32_t slot, const FrameLog& log,
         size_t(FrameLog::kLines) * FrameLog::kFallbackWords);
 
     const bool refs = (hd_ || effects_) && hd_frame && !hd_frame->refs.empty();
-    if (refs)
-        put(kHdRefsAt, hd_frame->refs.data(), hd_frame->refs.size(), size_t(FrameLog::kLines) * HdFrame::kLineRefs);
-    Sections sections{kLutAt, kLinesAt, kEventsAt, kPalettesAt, kFallbackAt, refs ? kHdRefsAt : kNone,
-                      scale_, hd_cols_, hd_rows_, hd_bg_table_, {kNone, kNone, kNone, kNone}, 0};
     if (refs) {
-        for (int i = 0; i < 4; ++i) sections.bg[i] = hd_ ? hd_frame->backgrounds[size_t(i)] : kNone;
+        put(kHdRefsAt, hd_frame->refs.data(), hd_frame->refs.size(), size_t(FrameLog::kLines) * HdFrame::kLineRefs);
+        if (hd_) put(kHdBgAt, hd_frame->backgrounds.data(), HdFrame::kBgSlots, HdFrame::kBgSlots);
+    }
+    Sections sections{kLutAt, kLinesAt, kEventsAt, kPalettesAt, kFallbackAt, refs ? kHdRefsAt : kNone,
+                      scale_, hd_cols_, hd_rows_, hd_bg_table_, {0, 0, 0, 0}, 0};
+    if (refs) {
+        for (int i = 0; i < 4; ++i) sections.bg_count[i] = hd_ ? std::min<uint32_t>(hd_frame->bg_count[size_t(i)], HdFrame::kBgPerLayer) : 0;
         sections.shadow = uint32_t(uint8_t(int8_t(hd_frame->shadow_x))) |
                           uint32_t(uint8_t(int8_t(hd_frame->shadow_y))) << 8 |
                           (hd_frame->shadow_strength & 0xFF) << 16;

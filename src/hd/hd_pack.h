@@ -36,8 +36,9 @@
 //
 // <background> lines draw a whole image behind or between the layers
 // (priority 0-39: 0-9 behind everything, 10-19 behind the background tiles,
-// 20-29 behind front sprites, 30-39 in front), chosen per frame by their
-// conditions. Sound tags and <options> are skipped.
+// 20-29 behind front sprites, 30-39 in front): per priority, the first
+// whose conditions hold this frame, higher priorities drawn on top. Sound
+// tags and <options> are skipped.
 #pragma once
 
 #include <array>
@@ -174,7 +175,14 @@ struct HdFrame {
     static constexpr uint32_t kNone = 0xFFFFFFFFu;
 
     std::vector<uint32_t> refs;
-    std::array<uint32_t, 4> backgrounds{kNone, kNone, kNone, kNone};   // per layer
+    // Background images, as Mesen draws them: for each priority 0-39, the
+    // first in file order whose conditions hold. Layer l (priorities
+    // 10l-10l+9) uses slots [10l, 10l + bg_count[l]), lowest priority
+    // first (drawn underneath).
+    static constexpr int kBgPerLayer = 10;
+    static constexpr int kBgSlots = 4 * kBgPerLayer;
+    std::array<uint32_t, kBgSlots> backgrounds{};
+    std::array<uint32_t, 4> bg_count{};
     // Drop shadow: offset in NES pixels, strength 0-255 (0 = off).
     int shadow_x = 0, shadow_y = 0;
     uint32_t shadow_strength = 0;

@@ -3,6 +3,12 @@
 // then applies the drop shadow, with little state, so it doesn't spill
 // registers on a Raspberry Pi 5.
 //
+// Greyscale and emphasis tint texture layers (HD art, background images)
+// as Mesen does (HdNesPack::ProcessGrayscaleAndEmphasis): greyscale is the
+// average of R, G and B, then each emphasis bit scales its channel by 1.1
+// and the other two by 0.9. NES colours already have both from the lookup
+// table. Mesen tints per scanline; this is per NES pixel.
+//
 // Drop shadows (src/hd/effect_manifest.h): the layers marked as casters at
 // the NES pixel `shadow` up and left darken this output pixel, at the same
 // sub-pixel, unless this pixel's top layer is itself a caster.
@@ -18,7 +24,7 @@ layout(std430, set = 0, binding = 4) readonly buffer Layers { uint lw[]; };
 layout(push_constant) uniform Sections {
     uint lut, lines, events, palettes, fallback, hd_refs;
     uint scale;      // output pixels per NES pixel
-    uint hd_cols, hd_rows, bg_table, bg0, bg1, bg2, bg3;
+    uint hd_cols, hd_rows, bg_table, bg0, bg1, bg2, bg3;   // bg*: background counts per layer
     uint shadow;     // bits 0-7 x, 8-15 y (signed NES pixels), 16-23 strength (0 = off)
 } pc;
 
@@ -50,7 +56,14 @@ void main() {
     const uvec2 p = uvec2(g.x, g.y / s);
     const uint sy = g.y % s;
     const uint rec = (p.y * 256u + p.x) * kRecordWords;
-    const uint n = lw[rec];
+    const uint head = lw[rec];
+    const uint n = head & 0xFFu;
+    const bool grey = (head & 0x100u) != 0u;
+    const uint emphasis = (head >> 9) & 7u;
+    vec3 tint = vec3(1.0);
+    if ((emphasis & 1u) != 0u) tint *= vec3(1.1, 0.9, 0.9);
+    if ((emphasis & 2u) != 0u) tint *= vec3(0.9, 1.1, 0.9);
+    if ((emphasis & 4u) != 0u) tint *= vec3(0.9, 0.9, 1.1);
     const vec3 backdrop = unpackUnorm4x8(lw[rec + 1u]).rgb;
     vec3 c[kScale];
     bool caster[kScale];
@@ -72,7 +85,10 @@ void main() {
         for (uint sx = 0u; sx < s; ++sx) {
             const vec4 t = texel(w0, w1, sx, sy);
             if (t.a == 0.0) continue;
-            c[sx] = mix(c[sx], t.rgb, t.a);
+            vec3 rgb = t.rgb;
+            if (grey) rgb = vec3((rgb.r + rgb.g + rgb.b) * (1.0 / 3.0));
+            if (emphasis != 0u) rgb = min(rgb * tint, vec3(1.0));
+            c[sx] = mix(c[sx], rgb, t.a);
             caster[sx] = casts;
         }
     }
@@ -83,7 +99,7 @@ void main() {
         if (src.x >= 0 && src.y >= 0 && src.x < 256 && src.y < 240) {
             const float dark = 1.0 - float(strength) / 255.0;
             const uint r2 = (uint(src.y) * 256u + uint(src.x)) * kRecordWords;
-            const uint n2 = lw[r2];
+            const uint n2 = lw[r2] & 0xFFu;
             bool shaded[kScale];
             for (uint sx = 0u; sx < s; ++sx) shaded[sx] = caster[sx];   // casters cast no shadow on themselves
             for (uint i = 0u; i < n2; ++i) {

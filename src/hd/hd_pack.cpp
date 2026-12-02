@@ -585,6 +585,7 @@ void HdMatcher::build(const HdPack* pack, const EffectManifest* fx, const FrameL
                       const std::vector<uint8_t>& chr, uint64_t frame, const Peek& peek, HdFrame& out) {
     out.refs.assign(size_t(FrameLog::kLines) * HdFrame::kLineRefs, 0);
     out.backgrounds.fill(HdFrame::kNone);
+    out.bg_count.fill(0);
     out.shadow_strength = 0;
     if (fx && fx->shadow()) {
         out.shadow_x = fx->shadow_x();
@@ -694,16 +695,16 @@ void HdMatcher::build(const HdPack* pack, const EffectManifest* fx, const FrameL
         }
     }
 
-    // Backgrounds: per priority 0-39, the first in file order whose
-    // conditions hold; one per layer of ten (the lowest priority found).
+    // Backgrounds, as Mesen (HdNesPack::OnBeforeApplyFilter): per priority
+    // 0-39, the first in file order whose conditions hold, so up to ten per
+    // layer, in priority order.
     if (pack) {
-        for (int p = 0; p < 40; ++p) {
-            const size_t layer = size_t(p / 10);
-            if (out.backgrounds[layer] != HdFrame::kNone) continue;
+        for (int p = 0; p < HdFrame::kBgSlots; ++p) {
+            const size_t layer = size_t(p / HdFrame::kBgPerLayer);
             for (size_t b = 0; b < pack->backgrounds_.size(); ++b) {
                 const auto& bg = pack->backgrounds_[b];
                 if (bg.priority != p || !all_hold(*pack, bg.uses_at, bg.uses, 0, 0, 0, false, ctx)) continue;
-                out.backgrounds[layer] = uint32_t(b);
+                out.backgrounds[layer * HdFrame::kBgPerLayer + out.bg_count[layer]++] = uint32_t(b);
                 break;
             }
         }

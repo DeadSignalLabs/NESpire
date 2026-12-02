@@ -388,8 +388,12 @@ see what each line drew: tileAtPosition, spriteAtPosition, tileNearby,
 spriteNearby (offset flipped with the sprite), memoryCheck and
 memoryCheckConstant (CPU memory, or PPU memory from the frame's
 snapshots), frameRange, hmirror, vmirror, bgpriority; `!` negates, `&`
-joins. `<background>` lines pick one image per layer of ten priorities
-each frame. A frame is at most 9,840 lookups and the matcher allocates
+joins. `<background>` lines are picked each frame as Mesen does: for
+each priority 0-39 the first in file order whose conditions hold, so up
+to ten per layer, drawn in priority order. Greyscale and emphasis tint
+HD art and background images with Mesen's formula (RGB average; ×1.1 on
+the emphasised channel, ×0.9 on the others), per NES pixel where Mesen
+does it per line; NES colours get them from the lookup table as before. A frame is at most 9,840 lookups and the matcher allocates
 nothing per frame.
 
 **Decided (2026-11-29): no G-buffer yet.** HD packs need only the tile
@@ -531,8 +535,9 @@ third_party/     vendored code, each with its licence
 - G-buffer packing (with the first effect that needs per-pixel metadata).
 - Rule files: effect manifests are our own TOML; HD packs are Mesen's
   `hires.txt`, read directly with its conditions and backgrounds. Not yet:
-  greyscale and emphasis on HD art, sound tags, `<options>`, and more than
-  one background image per layer of ten priorities.
+  sound tags, `<options>`, `<patch>`, `<supportedRom>`, `<overscan>`,
+  Mesen2's background blend modes (add, subtract) and its later tags and
+  conditions.
 - Effect shader language and how user shaders are sandboxed against bad
   input (they only see the G-buffer, so the risk is GPU hangs, not data
   access).

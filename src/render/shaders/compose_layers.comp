@@ -17,7 +17,9 @@
 // at this pixel, as on the NES. An NES pixel (no HD art) is opaque, so the
 // list restarts at it. HD art (src/hd/hd_pack.h) and background images
 // are partly transparent, decided per output pixel by the art's alpha.
-// Greyscale and emphasis don't touch HD art yet.
+// Greyscale and emphasis ($2001) reach NES colours through the lookup
+// table; for HD art and background images the record carries the bits and
+// compose_resolve.comp tints the texels as Mesen does.
 //
 // Each layer is two words:
 //   word 0  bit 0 texture (else a solid NES colour), bit 1 casts a drop
@@ -25,7 +27,8 @@
 //           bits 8-15 brightness (128 = as drawn)
 //   word 1  solid: RGBA8 (R in the low byte); texture: where output
 //           sub-pixel (0, 0) is in hd_tex: x | y << 12 | layer << 24
-// A record is a count, the backdrop RGBA, then up to kMaxLayers layers.
+// A record is a count (bits 0-7; bit 8 greyscale, bits 9-11 emphasis red,
+// green, blue), the backdrop RGBA, then up to kMaxLayers layers.
 #version 450
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -46,7 +49,9 @@ layout(push_constant) uniform Sections {
     uint hd_cols;    // atlas tiles per row of hd_tex
     uint hd_rows;    // atlas rows per layer of hd_tex
     uint bg_table;   // where the background table starts in hd[]
-    uint bg0, bg1, bg2, bg3;   // background per layer, or kNone
+    // Backgrounds per layer (0-10), listed at hd_refs + 240 * kLineRefs,
+    // kBgPerLayer slots per layer, lowest priority first.
+    uint bg0, bg1, bg2, bg3;
     uint shadow;     // bits 0-7 x, 8-15 y (signed NES pixels), 16-23 strength (0 = off)
 } pc;
 
@@ -58,6 +63,7 @@ const uint kSpriteWords = 70u;
 const uint kPaletteWords = 8u;
 const uint kFallbackWords = 128u;
 const uint kLineRefs = 41u;
+const uint kBgPerLayer = 10u;
 const uint kEventMask = 0u, kEventFineX = 1u, kEventPalette = 2u, kEventV = 3u;
 const uint kMaxLayers = 10u;
 const uint kRecordWords = 2u + 2u * kMaxLayers;
@@ -90,7 +96,7 @@ void emit(uint word0, uint word1) {
 }
 
 void finish(uint backdrop) {
-    lw[g_rec] = g_n;
+    lw[g_rec] = g_n | ((g_mask & 1u) << 8) | (((g_mask >> 5) & 7u) << 9);
     lw[g_rec + 1u] = backdrop;
 }
 
@@ -106,12 +112,10 @@ uint tile_coord(uint ref, uint col, uint row, out uint brightness) {
            ((tile / per_layer) << 24);
 }
 
-// Background image layer `l` (0-3) at NES pixel (x, y), with the line's
-// scroll (v and fine x at the line's start) times the image's scroll
-// ratios, as Mesen places it.
-void emit_background(uint l, uint x, uint y, uint v, uint fine_x) {
-    const uint b = l == 0u ? pc.bg0 : l == 1u ? pc.bg1 : l == 2u ? pc.bg2 : pc.bg3;
-    if (b == kNone) return;
+// Background image `b` at NES pixel (x, y), with the line's scroll (v and
+// fine x at the line's start) times the image's scroll ratios, as Mesen
+// places it.
+void emit_image(uint b, uint x, uint y, uint v, uint fine_x) {
     const uint row = pc.bg_table + b * 10u;   // HdPack::kBgWords
     const uint width = hd[row + 3u], height = hd[row + 4u];
     if (width == 0u) return;
@@ -127,6 +131,13 @@ void emit_background(uint l, uint x, uint y, uint v, uint fine_x) {
     const uint ty = hd[row + 1u] + uint((top + int(y) + by) * scale);
     const uint brightness = (hd[row + 7u] * 128u + 127u) / 255u;
     emit(kTexture | (brightness << 8), tx | (ty << 12) | (hd[row + 2u] << 24));
+}
+
+// Background image layer `l` (0-3): its images, lowest priority first.
+void emit_background(uint l, uint x, uint y, uint v, uint fine_x) {
+    const uint n = l == 0u ? pc.bg0 : l == 1u ? pc.bg1 : l == 2u ? pc.bg2 : pc.bg3;
+    const uint list = pc.hd_refs + 240u * kLineRefs + l * kBgPerLayer;
+    for (uint i = 0u; i < n; ++i) emit_image(w[list + i], x, y, v, fine_x);
 }
 
 uint sprite_px(uint s, uint off) {
@@ -160,6 +171,7 @@ void main() {
     const uint h0 = w[line], h1 = w[line + 1u], h2 = w[line + 2u], h3 = w[line + 3u];
     g_rec = (p.y * 256u + x) * kRecordWords;
     g_n = 0u;
+    g_mask = 0u;
 
     if (dot >= ((h0 >> 16) & 0x1FFu)) {
         // Drawn by the CPU.
