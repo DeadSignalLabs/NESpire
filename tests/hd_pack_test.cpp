@@ -13,11 +13,15 @@
 //     times. With a `nearest` pack every frame must match, except where the
 //     game changes the palette mid-line or uses greyscale or emphasis (HD
 //     art doesn't follow those yet). --png saves the last frame;
-//     --time-only skips the readback and the comparison, to time compose.
+//     --time-only skips the readback and the comparison, to time compose;
+//     --manifest adds a game's effects (drop shadows), so frames won't match;
+//     --max-scale N draws the pack at most N times 256x240 (as the core's
+//     scale limit option).
 //
 // Exit status: 0 on success (check: every frame matched), 1 on mismatches,
 // 2 on errors.
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -34,6 +38,7 @@
 #include "core/cartridge.h"
 #include "core/console.h"
 #include "core/palette.h"
+#include "hd/effect_manifest.h"
 #include "hd/hd_pack.h"
 #include "headless_gpu.h"
 
@@ -157,14 +162,16 @@ int make(int argc, char** argv) {
             auto add = [&](uint32_t physical, uint32_t base) {
                 const uint32_t tile = physical & 0xFFFFF0u;
                 if (tile + 16 > chr.size()) return;
-                const uint32_t palette = pb(0) << 24 | pb(base + 1) << 16 | pb(base + 2) << 8 | pb(base + 3);
+                const uint32_t palette = (base >= 0x10 ? 0xFFu : pb(0)) << 24 | pb(base + 1) << 16 | pb(base + 2) << 8 | pb(base + 3);
                 std::string key;
                 if (by_data) {
                     char hex[33];
                     for (int i = 0; i < 16; ++i) std::snprintf(hex + 2 * i, 3, "%02X", chr[tile + i]);
                     key = hex;
                 } else {
-                    key = std::to_string(tile >> 4);
+                    char num[16];   // hex, as format 104 and later write it
+                    std::snprintf(num, sizeof num, "%X", tile >> 4);
+                    key = num;
                 }
                 if (index.count({key, palette})) return;
                 index[{key, palette}] = seen.size();
@@ -208,7 +215,7 @@ int make(int argc, char** argv) {
                     pixels[size_t(ty + y) * w + size_t(tx + x)] = v ? rgba(colours[v]) : 0;
                 }
             char pal[9];
-            std::snprintf(pal, sizeof pal, "%08X", s.palette);
+            std::snprintf(pal, sizeof pal, "%08X", s.palette);   // sprite palettes start FF
             txt << "<tile>" << img << "," << s.key << "," << pal << "," << tx << "," << ty << ",1,N\n";
         }
         if (!write_png(out + "/tiles" + std::to_string(img) + ".png", w, h, pixels.data())) {
@@ -229,16 +236,25 @@ int check(int argc, char** argv) {
     const char* png_out = nullptr;
     const char* device = nullptr;
     bool time_only = false;
+    const char* manifest = nullptr;
+    int max_scale = 0;
     for (int i = 4; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--frames" && i + 1 < argc) frames = std::atol(argv[++i]);
         else if (a == "--png" && i + 1 < argc) png_out = argv[++i];
         else if (a == "--device" && i + 1 < argc) device = argv[++i];
         else if (a == "--time-only") time_only = true;
+        else if (a == "--manifest" && i + 1 < argc) manifest = argv[++i];
+        else if (a == "--max-scale" && i + 1 < argc) max_scale = std::atoi(argv[++i]);
     }
     HdPack pack;
     std::string error;
-    if (!pack.load(pack_path, error)) {
+    if (!pack.load(pack_path, error, max_scale)) {
+        std::fprintf(stderr, "%s\n", error.c_str());
+        return 2;
+    }
+    EffectManifest fx;
+    if (manifest && !fx.load(manifest, error)) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return 2;
     }
@@ -253,15 +269,16 @@ int check(int argc, char** argv) {
     for (int i = 0; i < 512; ++i) lut[i] = rgba(i & 0x3F);
     Gpu gpu;
     const uint32_t scale = uint32_t(pack.scale());
-    if (!gpu.init(device, scale, &pack, lut)) return 2;
+    if (!gpu.init(device, scale, &pack, lut, manifest != nullptr)) return 2;
     gpu.readback_on = !time_only;
     std::printf("device: %s; pack: scale %d, %d tiles\n", gpu.name.c_str(), pack.scale(), pack.stats().tiles);
 
     HdMatcher matcher;
-    std::vector<uint32_t> refs;
+    HdFrame hd_frame;
     const uint32_t w = gpu.width, h = gpu.height;
     std::vector<uint32_t> got(size_t(w) * h);
     long compared = 0, bad = 0, matched = 0, looked = 0;
+    double match_ms = 0;
     std::string first;
     uint32_t seed = 1;
     uint8_t buttons = 0;
@@ -271,10 +288,12 @@ int check(int argc, char** argv) {
         console.run_frame();
         const FrameLog& log = console.ppu().frame_log();
         if (!log.complete || !console.ppu().frame_drawn()) continue;
-        matcher.build(pack, log, console.mapper()->chr(), refs);
+        const auto m0 = std::chrono::steady_clock::now();
+        matcher.build(&pack, manifest ? &fx : nullptr, log, console.mapper()->chr(), uint64_t(f), {}, hd_frame);
+        match_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m0).count();
         matched += matcher.matched();
         looked += matcher.looked_up();
-        const uint8_t* drawn = gpu.draw_rgba(log, &refs);
+        const uint8_t* drawn = gpu.draw_rgba(log, &hd_frame);
         ++compared;
         if (time_only) continue;
         std::memcpy(got.data(), drawn, got.size() * 4);
@@ -307,6 +326,7 @@ int check(int argc, char** argv) {
     if (gpu.frames)
         std::printf("GPU: %.3f ms per frame at %ux%u (upload, compose, readback, wait)\n",
                     gpu.total_ms / double(gpu.frames), w, h);
+    if (compared) std::printf("CPU tile matching: %.3f ms per frame\n", match_ms / double(compared));
     gpu.shutdown();
     return bad ? 1 : 0;
 }
@@ -318,7 +338,8 @@ int main(int argc, char** argv) {
     if (argc >= 4 && std::strcmp(argv[1], "check") == 0) return check(argc, argv);
     std::fprintf(stderr,
                  "usage: %s make <rom.nes> <out folder> [--scale N] [--style nearest|epx] [--frames N]\n"
-                 "       %s check <rom.nes> <pack folder> [--frames N] [--png out.png] [--device TEXT]\n",
+                 "       %s check <rom.nes> <pack folder> [--frames N] [--png out.png] [--device TEXT]\n"
+                 "              [--time-only] [--manifest game.toml] [--max-scale N]\n",
                  argv[0], argv[0]);
     return 2;
 }

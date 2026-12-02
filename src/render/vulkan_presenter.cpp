@@ -53,7 +53,7 @@ uint32_t VulkanPresenter::find_memory_type(uint32_t type_bits, VkMemoryPropertyF
 }
 
 bool VulkanPresenter::init(const retro_hw_render_interface_vulkan* vk, uint32_t scale,
-                           const HdPack* hd) {
+                           const HdPack* hd, bool effects) {
     if (!vk || vk->interface_version != RETRO_HW_RENDER_INTERFACE_VULKAN_VERSION) return false;
     vk_ = vk;
     scale_ = scale < 1 ? 1 : scale;
@@ -83,7 +83,7 @@ bool VulkanPresenter::init(const retro_hw_render_interface_vulkan* vk, uint32_t 
     // reference PPU and present().
     GpuCompose::Device dev{vk_->instance, vk_->gpu, vk_->device, vk_->get_instance_proc_addr,
                            vk_->get_device_proc_addr};
-    if (!compose_.init(dev, views, scale_, hd)) compose_.shutdown();
+    if (!compose_.init(dev, views, scale_, hd, effects)) compose_.shutdown();
     stats_ = CheckStats{};
     return true;
 }
@@ -305,7 +305,7 @@ void VulkanPresenter::present(const uint32_t* rgba) {
 }
 
 void VulkanPresenter::present_log(const FrameLog& log, const uint32_t* expected,
-                                  const std::vector<uint32_t>* hd_refs) {
+                                  const HdFrame* hd) {
     if (!compose_.ready()) return;
     Frame* fp = begin_frame();
     if (!fp) return;
@@ -325,7 +325,7 @@ void VulkanPresenter::present_log(const FrameLog& log, const uint32_t* expected,
     CmdPipelineBarrier(f.cmd, kFrontendStages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0,
                        nullptr, 1, &b);
 
-    compose_.record(f.cmd, uint32_t(&f - frames_.data()), log, hd_refs);
+    compose_.record(f.cmd, uint32_t(&f - frames_.data()), log, hd);
 
     VkPipelineStageFlags src_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;

@@ -1,0 +1,11 @@
+# Donkey Kong: drop shadows under Mario, barrels, fireballs and Pauline.
+# Copy to <frontend system folder>/NESpire/<ROM name>.toml (in Arcadia 20XX:
+# <user data>/savedata/NESpire/), named after the ROM file.
+[shadow]
+enabled = true
+offset = [2, 2]        # NES pixels, right and down
+strength = 0.4
+sprites = true
+# Donkey Kong himself, the barrel stack and the oil drum are background
+# tiles in this game, so they are listed here to cast shadows too.
+background_tiles = [360-365, 374-463, 332-347]

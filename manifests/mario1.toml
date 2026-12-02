@@ -1,0 +1,10 @@
+# Super Mario Bros.: drop shadows under Mario, enemies, items and fireballs.
+# Copy to <frontend system folder>/NESpire/<ROM name>.toml (in Arcadia 20XX:
+# <user data>/savedata/NESpire/), named after the ROM file.
+[shadow]
+enabled = true
+offset = [2, 2]        # NES pixels, right and down
+strength = 0.4
+sprites = true
+# The status bar: sprite 0 sits under the coin icon for the scroll split.
+exclude_lines = [0-31]

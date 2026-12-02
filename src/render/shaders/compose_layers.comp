@@ -1,0 +1,247 @@
+// HD compose, pass 1 of 2: for HD packs, effects and scales above 1.
+// compose.comp stays the shader for plain 1x (the same rules without this
+// work); keep the three in step.
+//
+// One invocation per NES pixel works out what is drawn there, bottom to
+// top, and writes it as a short layer list to the `layers` buffer;
+// compose_resolve.comp then builds each output pixel from its NES pixel's
+// list. Splitting it this way keeps the per-output-pixel shader small: on
+// a Raspberry Pi 5 (v3dv) a single shader holding every layer through the
+// per-output-pixel loop spilled registers and ran at 60-90 ms a frame.
+//
+// Layer order, as Mesen draws HD packs: backdrop, background image layer
+// 0, sprites behind the background, layer 1, the background tile, layer 2,
+// front sprites, layer 3. Within each sprite group, later OAM slots are
+// drawn first so earlier ones end on top, and a front sprite shows only if
+// it comes before (in OAM order) every opaque behind-the-background sprite
+// at this pixel, as on the NES. An NES pixel (no HD art) is opaque, so the
+// list restarts at it. HD art (src/hd/hd_pack.h) and background images
+// are partly transparent, decided per output pixel by the art's alpha.
+// Greyscale and emphasis don't touch HD art yet.
+//
+// Each layer is two words:
+//   word 0  bit 0 texture (else a solid NES colour), bit 1 casts a drop
+//           shadow, bit 2 flip x, bit 3 flip y within the NES pixel,
+//           bits 8-15 brightness (128 = as drawn)
+//   word 1  solid: RGBA8 (R in the low byte); texture: where output
+//           sub-pixel (0, 0) is in hd_tex: x | y << 12 | layer << 24
+// A record is a count, the backdrop RGBA, then up to kMaxLayers layers.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Log { uint w[]; };
+// The HD pack (HdPack::gpu_words): tile entries and the background table.
+layout(std430, set = 0, binding = 2) readonly buffer Hd { uint hd[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer Layers { uint lw[]; };
+
+layout(push_constant) uniform Sections {
+    uint lut;        // 512 words: 9-bit pixel value -> RGBA8 (R in the low byte)
+    uint lines;      // 240 line records
+    uint events;
+    uint palettes;
+    uint fallback;
+    uint hd_refs;    // 41 words per line, or kNone
+    uint scale;      // output pixels per NES pixel
+    uint hd_cols;    // atlas tiles per row of hd_tex
+    uint hd_rows;    // atlas rows per layer of hd_tex
+    uint bg_table;   // where the background table starts in hd[]
+    uint bg0, bg1, bg2, bg3;   // background per layer, or kNone
+    uint shadow;     // bits 0-7 x, 8-15 y (signed NES pixels), 16-23 strength (0 = off)
+} pc;
+
+const uint kNone = 0xFFFFFFFFu;
+const uint kCaster = 0x80000000u;
+const uint kLineWords = 86u;
+const uint kTileWords = 4u;
+const uint kSpriteWords = 70u;
+const uint kPaletteWords = 8u;
+const uint kFallbackWords = 128u;
+const uint kLineRefs = 41u;
+const uint kEventMask = 0u, kEventFineX = 1u, kEventPalette = 2u, kEventV = 3u;
+const uint kMaxLayers = 10u;
+const uint kRecordWords = 2u + 2u * kMaxLayers;
+const uint kTexture = 1u, kCasts = 2u, kFlipX = 4u, kFlipY = 8u;
+
+// Set once per invocation.
+uint g_pal, g_first, g_count, g_dot, g_mask;
+uint g_rec, g_n;
+
+uint value_for(uint addr) {
+    if ((addr & 0x13u) == 0x10u) addr &= 0x0Fu;
+    uint colour = (w[g_pal + (addr >> 2)] >> ((addr & 3u) * 8u)) & 0xFFu;
+    for (uint i = 0u; i < g_count; ++i) {
+        const uint e = w[g_first + i];
+        if ((e & 0x1FFu) > g_dot) break;
+        if (((e >> 9) & 7u) == kEventPalette && ((e >> 24) & 0x1Fu) == addr) colour = (e >> 16) & 0x3Fu;
+    }
+    if ((g_mask & 0x01u) != 0u) colour &= 0x30u;   // greyscale
+    return colour | ((g_mask & 0xE0u) << 1);
+}
+
+uint rgba_word(uint value) { return w[pc.lut + value]; }
+
+void emit(uint word0, uint word1) {
+    if ((word0 & kTexture) == 0u) g_n = 0u;   // opaque: covers everything below
+    if (g_n == kMaxLayers) g_n = kMaxLayers - 1u;
+    lw[g_rec + 2u + g_n * 2u] = word0;
+    lw[g_rec + 3u + g_n * 2u] = word1;
+    ++g_n;
+}
+
+void finish(uint backdrop) {
+    lw[g_rec] = g_n;
+    lw[g_rec + 1u] = backdrop;
+}
+
+// Where an HD tile's art for this NES pixel starts in hd_tex. `col` and
+// `row` are the pixel's place in the 8x8 tile (already flipped).
+uint tile_coord(uint ref, uint col, uint row, out uint brightness) {
+    const uint entry = hd[(ref & ~kCaster) - 1u];
+    const uint size = pc.scale * 8u;
+    const uint tile = entry & 0xFFFFFFu, per_layer = pc.hd_cols * pc.hd_rows;
+    const uint r = tile % per_layer;
+    brightness = entry >> 24;
+    return ((r % pc.hd_cols) * size + col * pc.scale) | (((r / pc.hd_cols) * size + row * pc.scale) << 12) |
+           ((tile / per_layer) << 24);
+}
+
+// Background image layer `l` (0-3) at NES pixel (x, y), with the line's
+// scroll (v and fine x at the line's start) times the image's scroll
+// ratios, as Mesen places it.
+void emit_background(uint l, uint x, uint y, uint v, uint fine_x) {
+    const uint b = l == 0u ? pc.bg0 : l == 1u ? pc.bg1 : l == 2u ? pc.bg2 : pc.bg3;
+    if (b == kNone) return;
+    const uint row = pc.bg_table + b * 10u;   // HdPack::kBgWords
+    const uint width = hd[row + 3u], height = hd[row + 4u];
+    if (width == 0u) return;
+    const int scale = int(pc.scale);
+    const int scroll_x = int((v & 31u) * 8u + fine_x + ((v >> 10) & 1u) * 256u);
+    const int scroll_y = int(((v >> 5) & 31u) * 8u + ((v >> 12) & 7u) + ((v >> 11) & 1u) * 240u);
+    const int left = int(hd[row + 5u]), top = int(hd[row + 6u]);
+    const int bx = int(float(scroll_x) * uintBitsToFloat(hd[row + 8u]));
+    const int by = int(float(scroll_y) * uintBitsToFloat(hd[row + 9u]));
+    if (int(y) < -by || (int(y) + top + by + 1) * scale > int(height)) return;
+    if (int(x) < -bx || int(x) > int(width) / scale - left - bx - 1) return;
+    const uint tx = hd[row] + uint((left + int(x) + bx) * scale);
+    const uint ty = hd[row + 1u] + uint((top + int(y) + by) * scale);
+    const uint brightness = (hd[row + 7u] * 128u + 127u) / 255u;
+    emit(kTexture | (brightness << 8), tx | (ty << 12) | (hd[row + 2u] << 24));
+}
+
+uint sprite_px(uint s, uint off) {
+    const uint bit = 7u - off;
+    return ((s >> bit) & 1u) | (((s >> (8u + bit)) & 1u) << 1);
+}
+
+// Sprite slot i of this line, if it covers x and has something here.
+void emit_sprite(uint line, uint refs, uint i, uint x, bool hd_on) {
+    const uint s = w[line + kSpriteWords + i * 2u];
+    const uint off = uint(int(x) - int(s >> 24));
+    const uint ref = hd_on ? w[refs + 33u + i] : 0u;
+    const uint casts = (ref & kCaster) != 0u ? kCasts : 0u;
+    if ((ref & ~kCaster) != 0u) {
+        const bool fx = (s & 0x400000u) != 0u, fy = (s & 0x800000u) != 0u;
+        uint brightness;
+        const uint coord = tile_coord(ref, fx ? 7u - off : off, w[line + kSpriteWords + i * 2u + 1u] & 7u, brightness);
+        emit(kTexture | casts | (fx ? kFlipX : 0u) | (fy ? kFlipY : 0u) | (brightness << 8), coord);
+    } else {
+        const uint px = sprite_px(s, off);
+        if (px != 0u) emit(casts, rgba_word(value_for(0x10u | (((s >> 16) & 3u) << 2) | px)));
+    }
+}
+
+void main() {
+    const uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= 256u || p.y >= 240u) return;
+    const uint x = p.x;
+    const uint dot = x + 1u;
+    const uint line = pc.lines + p.y * kLineWords;
+    const uint h0 = w[line], h1 = w[line + 1u], h2 = w[line + 2u], h3 = w[line + 3u];
+    g_rec = (p.y * 256u + x) * kRecordWords;
+    g_n = 0u;
+
+    if (dot >= ((h0 >> 16) & 0x1FFu)) {
+        // Drawn by the CPU.
+        const uint word = w[pc.fallback + (h3 & 0xFFFFu) * kFallbackWords + (x >> 1)];
+        finish(rgba_word((word >> ((x & 1u) * 16u)) & 0xFFFFu));
+        return;
+    }
+
+    uint mask = h0 & 0xFFu, fine_x = (h0 >> 8) & 7u, v = h1 & 0x7FFFu;
+    g_first = pc.events + (h2 & 0xFFFFu);
+    g_count = h2 >> 16;
+    g_dot = dot;
+    g_pal = pc.palettes + (h1 >> 16) * kPaletteWords;
+    for (uint i = 0u; i < g_count; ++i) {
+        const uint e = w[g_first + i];
+        if ((e & 0x1FFu) > dot) break;
+        const uint kind = (e >> 9) & 7u, val = e >> 16;
+        if (kind == kEventMask) mask = val;
+        else if (kind == kEventFineX) fine_x = val;
+        else if (kind == kEventV) v = val;
+    }
+    g_mask = mask;
+
+    if ((mask & 0x18u) == 0u) {
+        // Rendering off: the PPU outputs the palette entry v points at.
+        finish(rgba_word(value_for((v & 0x3F00u) == 0x3F00u ? v & 0x1Fu : 0u)));
+        return;
+    }
+
+    const bool hd_on = pc.hd_refs != kNone;
+    const uint refs = hd_on ? pc.hd_refs + p.y * kLineRefs : 0u;
+    const uint line_v = h1 & 0x7FFFu, line_fine_x = (h0 >> 8) & 7u;
+
+    // Sprites over this pixel; the first opaque behind-background one.
+    const bool sprites_on = (mask & 0x10u) != 0u && (x >= 8u || (mask & 0x04u) != 0u);
+    const uint sprites = sprites_on ? (h0 >> 12) & 0xFu : 0u;
+    uint first_behind = 8u;
+    for (uint i = 0u; i < sprites; ++i) {
+        const uint s = w[line + kSpriteWords + i * 2u];
+        const int off = int(x) - int(s >> 24);
+        if (off < 0 || off > 7 || (s & 0x200000u) == 0u) continue;
+        if (sprite_px(s, uint(off)) != 0u) {
+            first_behind = i;
+            break;
+        }
+    }
+
+    emit_background(0u, x, p.y, line_v, line_fine_x);
+    for (int i = int(sprites) - 1; i >= 0; --i) {
+        const uint s = w[line + kSpriteWords + uint(i) * 2u];
+        const int off = int(x) - int(s >> 24);
+        if (off < 0 || off > 7 || (s & 0x200000u) == 0u) continue;
+        emit_sprite(line, refs, uint(i), x, hd_on);
+    }
+    emit_background(1u, x, p.y, line_v, line_fine_x);
+
+    // The background tile.
+    if ((mask & 0x08u) != 0u && (x >= 8u || (mask & 0x02u) != 0u)) {
+        const uint pos = x + fine_x;
+        const uint slot = pos >> 3;
+        const uint tile = w[line + kTileWords + slot * 2u];
+        const uint ref = hd_on ? w[refs + slot] : 0u;
+        const uint casts = (ref & kCaster) != 0u ? kCasts : 0u;
+        if ((ref & ~kCaster) != 0u) {
+            uint brightness;
+            const uint coord = tile_coord(ref, pos & 7u, w[line + kTileWords + slot * 2u + 1u] & 7u, brightness);
+            emit(kTexture | casts | (brightness << 8), coord);
+        } else {
+            const uint bit = 7u - (pos & 7u);
+            const uint px = ((tile >> bit) & 1u) | (((tile >> (8u + bit)) & 1u) << 1);
+            if (px != 0u) emit(casts, rgba_word(value_for((((tile >> 16) & 3u) << 2) | px)));
+        }
+    }
+
+    emit_background(2u, x, p.y, line_v, line_fine_x);
+    for (int i = int(sprites) - 1; i >= 0; --i) {
+        if (uint(i) >= first_behind) continue;
+        const uint s = w[line + kSpriteWords + uint(i) * 2u];
+        const int off = int(x) - int(s >> 24);
+        if (off < 0 || off > 7 || (s & 0x200000u) != 0u) continue;
+        emit_sprite(line, refs, uint(i), x, hd_on);
+    }
+    emit_background(3u, x, p.y, line_v, line_fine_x);
+    finish(rgba_word(value_for(0u)));
+}

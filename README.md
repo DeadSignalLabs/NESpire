@@ -4,7 +4,7 @@ A NES emulator, built as a libretro core, whose PPU renders on the GPU
 through Vulkan, so that it can do HD tile packs and shader effects such as
 sprites casting drop shadows. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-Status: runs NROM (mapper 0) and CNROM (mapper 3) games, with sound from
+Status: runs NROM (0), MMC1 (1), UxROM (2), CNROM (3) and MMC3 (4) games, with sound from
 the APU (all five channels, 44100 Hz). With a Vulkan frontend, frames are
 drawn on the GPU by a compute shader from a log the PPU records, matching
 the cycle-accurate reference PPU pixel for pixel; without one, the
@@ -19,9 +19,22 @@ the same.
 
 HD packs: put a Mesen-format pack (`hires.txt` and its PNG images) in
 `<frontend system folder>/HdPacks/<ROM file name without .nes>/`, or point
-`NESPIRE_HD_PACK` at its folder. The output becomes the pack's scale times
-256x240. Core option **HD packs** (or `NESPIRE_HD=0`) turns them off; it
-applies when a game is loaded. Needs the Vulkan renderer.
+`NESPIRE_HD_PACK` at its folder. In Arcadia 20XX the system folder is
+`savedata` in its user data folder (`--userdata`; by default
+`~/.local/share/DeadSignalLabs/Arcadia20XX/`), so a pack for `mario1.nes`
+goes in `<user data>/savedata/HdPacks/mario1/hires.txt`; in RetroArch it
+is the System/BIOS folder. Conditions and background images work as in
+Mesen. The output becomes the pack's scale times 256x240, at most 2x on
+ARM unless the core option **HD pack scale limit** (or
+`NESPIRE_HD_MAX_SCALE`, 0 = the pack's own) says otherwise. Core option
+**HD packs** (or `NESPIRE_HD=0`) turns them off. These apply when a game is
+loaded, and need the Vulkan renderer.
+
+Drop shadows: a game's effect manifest, `<system folder>/NESpire/<ROM
+name>.toml` (or `NESPIRE_MANIFEST`), says which tiles cast them; see
+`manifests/` and docs/ARCHITECTURE.md, "Effect passes". Core option **Drop
+shadows** (or `NESPIRE_SHADOWS=manifest|sprites|off`) can also put them on
+every sprite, or turn them off.
 
 ## Build
 
@@ -80,7 +93,8 @@ HD packs: `hd_pack_test make` plays a ROM and writes a pack with art for
 every tile and palette it drew (`--style nearest` repeats pixels, `epx`
 smooths edges); `hd_pack_test check` draws the ROM with a pack and compares
 each frame with the reference PPU scaled up, which a `nearest` pack must
-match exactly (`--png` saves the last frame, `--time-only` times compose):
+match exactly (`--png` saves the last frame, `--time-only` times compose,
+`--manifest game.toml` adds drop shadows, `--max-scale N` draws smaller):
 
 ```bash
 build/hd_pack_test make game.nes /tmp/pack --scale 4 --style nearest

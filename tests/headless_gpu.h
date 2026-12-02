@@ -75,7 +75,7 @@ struct Gpu {
     // what pixel values become; null gives the identity, R = value bits
     // 0-7 and G = bit 8, so a readback compares values, not colours.
     bool init(const char* want, uint32_t scale = 1, const HdPack* hd = nullptr,
-              const uint32_t* lut = nullptr) {
+              const uint32_t* lut = nullptr, bool effects = false) {
         width = FrameLog::kWidth * scale;
         height = FrameLog::kLines * scale;
         lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -192,7 +192,7 @@ struct Gpu {
         CreateFence(device, &fi, nullptr, &fence);
 
         GpuCompose::Device cd{instance, phys, device, gipa, gdpa};
-        if (!compose.init(cd, {view}, scale, hd)) return fail("GpuCompose::init failed");
+        if (!compose.init(cd, {view}, scale, hd, effects)) return fail("GpuCompose::init failed");
         uint32_t identity[512];
         for (uint32_t i = 0; i < 512; ++i) identity[i] = 0xFF000000u | i;
         compose.set_lut(lut ? lut : identity);
@@ -205,7 +205,7 @@ struct Gpu {
     }
 
     // Draws `log` and returns the image read back: width x height RGBA8.
-    const uint8_t* draw_rgba(const FrameLog& log, const std::vector<uint32_t>* hd_refs = nullptr) {
+    const uint8_t* draw_rgba(const FrameLog& log, const HdFrame* hd = nullptr) {
         const auto t0 = std::chrono::steady_clock::now();
         ResetCommandBuffer(cmd, 0);
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -221,7 +221,7 @@ struct Gpu {
         b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
                            nullptr, 0, nullptr, 1, &b);
-        compose.record(cmd, 0, log, hd_refs);
+        compose.record(cmd, 0, log, hd);
         if (readback_on) {
         b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;

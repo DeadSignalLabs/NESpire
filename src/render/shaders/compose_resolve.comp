@@ -1,0 +1,103 @@
+// HD compose, pass 2 of 2: builds each output pixel from its NES pixel's
+// layer list (written by compose_layers.comp, which documents the format),
+// then applies the drop shadow, with little state, so it doesn't spill
+// registers on a Raspberry Pi 5.
+//
+// Drop shadows (src/hd/effect_manifest.h): the layers marked as casters at
+// the NES pixel `shadow` up and left darken this output pixel, at the same
+// sub-pixel, unless this pixel's top layer is itself a caster.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D out_image;
+// The HD pack's art and background images (HdPack::texture).
+layout(set = 0, binding = 3) uniform sampler2DArray hd_tex;
+layout(std430, set = 0, binding = 4) readonly buffer Layers { uint lw[]; };
+
+layout(push_constant) uniform Sections {
+    uint lut, lines, events, palettes, fallback, hd_refs;
+    uint scale;      // output pixels per NES pixel
+    uint hd_cols, hd_rows, bg_table, bg0, bg1, bg2, bg3;
+    uint shadow;     // bits 0-7 x, 8-15 y (signed NES pixels), 16-23 strength (0 = off)
+} pc;
+
+const uint kMaxLayers = 10u;
+const uint kRecordWords = 2u + 2u * kMaxLayers;
+const uint kTexture = 1u, kCasts = 2u, kFlipX = 4u, kFlipY = 8u;
+
+// The scale, fixed when the pipeline is built (GpuCompose), so the
+// per-row loops unroll and their texture fetches can overlap.
+layout(constant_id = 0) const uint kScale = 1u;
+
+// Texture layer (w0, w1) at sub-pixel (sx, sy).
+vec4 texel(uint w0, uint w1, uint sx, uint sy) {
+    const uint s = kScale;
+    const uint tx = (w1 & 0xFFFu) + ((w0 & kFlipX) != 0u ? s - 1u - sx : sx);
+    const uint ty = ((w1 >> 12) & 0xFFFu) + ((w0 & kFlipY) != 0u ? s - 1u - sy : sy);
+    vec4 c = texelFetch(hd_tex, ivec3(tx, ty, w1 >> 24), 0);
+    const uint brightness = (w0 >> 8) & 0xFFu;
+    if (brightness != 128u) c.rgb = min(c.rgb * (float(brightness) / 128.0), vec3(1.0));
+    return c;
+}
+
+// One invocation per NES pixel and output row: the `scale` output pixels
+// of that row share the record, read once.
+void main() {
+    const uvec2 g = gl_GlobalInvocationID.xy;
+    const uint s = kScale;
+    if (g.x >= 256u || g.y >= 240u * s) return;
+    const uvec2 p = uvec2(g.x, g.y / s);
+    const uint sy = g.y % s;
+    const uint rec = (p.y * 256u + p.x) * kRecordWords;
+    const uint n = lw[rec];
+    const vec3 backdrop = unpackUnorm4x8(lw[rec + 1u]).rgb;
+    vec3 c[kScale];
+    bool caster[kScale];
+    for (uint sx = 0u; sx < s; ++sx) {
+        c[sx] = backdrop;
+        caster[sx] = false;
+    }
+    for (uint i = 0u; i < n; ++i) {
+        const uint w0 = lw[rec + 2u + i * 2u], w1 = lw[rec + 3u + i * 2u];
+        const bool casts = (w0 & kCasts) != 0u;
+        if ((w0 & kTexture) == 0u) {
+            const vec3 solid = unpackUnorm4x8(w1).rgb;
+            for (uint sx = 0u; sx < s; ++sx) {
+                c[sx] = solid;
+                caster[sx] = casts;
+            }
+            continue;
+        }
+        for (uint sx = 0u; sx < s; ++sx) {
+            const vec4 t = texel(w0, w1, sx, sy);
+            if (t.a == 0.0) continue;
+            c[sx] = mix(c[sx], t.rgb, t.a);
+            caster[sx] = casts;
+        }
+    }
+
+    const uint strength = (pc.shadow >> 16) & 0xFFu;
+    if (strength != 0u) {
+        const ivec2 src = ivec2(p) - ivec2(int(pc.shadow << 24) >> 24, int(pc.shadow << 16) >> 24);
+        if (src.x >= 0 && src.y >= 0 && src.x < 256 && src.y < 240) {
+            const float dark = 1.0 - float(strength) / 255.0;
+            const uint r2 = (uint(src.y) * 256u + uint(src.x)) * kRecordWords;
+            const uint n2 = lw[r2];
+            bool shaded[kScale];
+            for (uint sx = 0u; sx < s; ++sx) shaded[sx] = caster[sx];   // casters cast no shadow on themselves
+            for (uint i = 0u; i < n2; ++i) {
+                const uint w0 = lw[r2 + 2u + i * 2u], w1 = lw[r2 + 3u + i * 2u];
+                if ((w0 & kCasts) == 0u) continue;
+                for (uint sx = 0u; sx < s; ++sx) {
+                    if (shaded[sx]) continue;
+                    if ((w0 & kTexture) == 0u || texel(w0, w1, sx, sy).a > 0.0) {
+                        c[sx] *= dark;
+                        shaded[sx] = true;
+                    }
+                }
+            }
+        }
+    }
+    for (uint sx = 0u; sx < s; ++sx) imageStore(out_image, ivec2(p.x * s + sx, g.y), vec4(c[sx], 1.0));
+}

@@ -29,7 +29,7 @@ public:
     // The output is 256*scale by 240*scale; `hd` (whose scale it must be)
     // is the HD pack the compose pass draws with, if any.
     bool init(const retro_hw_render_interface_vulkan* vk, uint32_t scale = 1,
-              const HdPack* hd = nullptr);
+              const HdPack* hd = nullptr, bool effects = false);
     // Called from context_destroy.
     void shutdown();
     bool ready() const { return vk_ != nullptr; }
@@ -53,7 +53,7 @@ public:
     // `expected` is width() x height(). `hd_refs` (HdMatcher::build) draws
     // tiles with the HD pack given to init().
     void present_log(const FrameLog& log, const uint32_t* expected,
-                     const std::vector<uint32_t>* hd_refs = nullptr);
+                     const HdFrame* hd = nullptr);
 
     struct CheckStats {
         uint64_t frames = 0;       // frames compared

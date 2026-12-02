@@ -8,7 +8,9 @@
 //
 // HD packs (Mesen's format, src/hd/hd_pack.h) are looked for at load time
 // in <system>/HdPacks/<ROM name>/, or at NESPIRE_HD_PACK. With one, the
-// output is the pack's scale times 256x240.
+// output is the pack's scale times 256x240. Effect manifests (drop shadows,
+// src/hd/effect_manifest.h) are looked for in <system>/NESpire/<ROM
+// name>.toml, or at NESPIRE_MANIFEST.
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +21,7 @@
 #include "core/cartridge.h"
 #include "core/console.h"
 #include "core/palette.h"
+#include "hd/effect_manifest.h"
 #include "hd/hd_pack.h"
 #include "libretro/libretro.h"
 #include "libretro/libretro_vulkan.h"
@@ -60,11 +63,29 @@ uint64_t check_reported = 0;   // mismatches already logged
 uint64_t check_logged = 0;     // frame count at the last summary
 // HD pack, chosen at load time (the output size can't change after that).
 bool want_hd = true;
+// Largest output scale for HD packs (0 = the pack's own). "auto" is 2 on
+// ARM (Raspberry Pi 5: a 4x pack with a full-screen background takes about
+// 30 ms a frame there, 2x about a quarter of that) and native elsewhere.
+#if defined(__aarch64__) || defined(__arm__)
+constexpr int kAutoHdScale = 2;
+#else
+constexpr int kAutoHdScale = 0;
+#endif
+int hd_max_scale = kAutoHdScale;
 bool hd_loaded = false;
 nespire::HdPack hd_pack;
 nespire::HdMatcher hd_matcher;
-std::vector<uint32_t> hd_refs;
+nespire::HdFrame hd_frame;
 uint64_t hd_logged = 0;
+// Effects (drop shadows), chosen at load time: from the game's manifest,
+// for every sprite, or off.
+enum class Shadows { Manifest, AllSprites, Off };
+Shadows want_shadows = Shadows::Manifest;
+bool effects_loaded = false;
+nespire::EffectManifest effects;
+// memoryCheck conditions: CPU memory, or PPU memory (bit 31) from the
+// frame's end-of-frame snapshots.
+nespire::HdMatcher::Peek hd_peek;
 std::vector<int16_t> audio_mono;
 std::vector<int16_t> audio_stereo;
 uint64_t frame_count = 0;
@@ -88,7 +109,7 @@ void context_reset() {
     }
     auto* vk = reinterpret_cast<const retro_hw_render_interface_vulkan*>(iface);
     if (!presenter.init(vk, hd_loaded ? uint32_t(hd_pack.scale()) : 1u,
-                        hd_loaded ? &hd_pack : nullptr)) {
+                        hd_loaded ? &hd_pack : nullptr, effects_loaded)) {
         log(RETRO_LOG_ERROR, "could not set up the Vulkan presenter");
         return;
     }
@@ -126,6 +147,16 @@ void read_options() {
     var = {"nespire_hd_packs", nullptr};
     if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
         want_hd = std::strcmp(var.value, "disabled") != 0;
+    var = {"nespire_hd_scale", nullptr};
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+        hd_max_scale = std::strcmp(var.value, "auto") == 0     ? kAutoHdScale
+                       : std::strcmp(var.value, "native") == 0 ? 0
+                                                               : std::atoi(var.value);
+    var = {"nespire_shadows", nullptr};
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+        want_shadows = std::strcmp(var.value, "off") == 0           ? Shadows::Off
+                       : std::strcmp(var.value, "all sprites") == 0 ? Shadows::AllSprites
+                                                                    : Shadows::Manifest;
     var = {"nespire_gpu_check", nullptr};
     if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
         gpu_check = std::strcmp(var.value, "enabled") == 0;
@@ -134,6 +165,11 @@ void read_options() {
     if (const char* env = std::getenv("NESPIRE_GPU_CHECK")) gpu_check = env[0] == '1';
     if (const char* env = std::getenv("NESPIRE_RENDERER")) want_gpu = std::strcmp(env, "reference") != 0;
     if (const char* env = std::getenv("NESPIRE_HD")) want_hd = env[0] != '0';
+    if (const char* env = std::getenv("NESPIRE_HD_MAX_SCALE")) hd_max_scale = std::atoi(env);   // 0 = native
+    if (const char* env = std::getenv("NESPIRE_SHADOWS"))
+        want_shadows = std::strcmp(env, "off") == 0       ? Shadows::Off
+                       : std::strcmp(env, "sprites") == 0 ? Shadows::AllSprites
+                                                          : Shadows::Manifest;
 }
 
 void report_check() {
@@ -152,14 +188,15 @@ void present_frame() {
 
     if (vulkan && ppu.frame_log_on() && frame_log.complete) {
         const uint32_t* expected = nullptr;
-        if (hd_loaded) {
-            hd_matcher.build(hd_pack, frame_log, console.mapper()->chr(), hd_refs);
-            if (frame_count - hd_logged >= 600 || hd_logged == 0) {
+        if (hd_loaded || effects_loaded) {
+            hd_matcher.build(hd_loaded ? &hd_pack : nullptr, effects_loaded ? &effects : nullptr, frame_log,
+                             console.mapper()->chr(), frame_count, hd_peek, hd_frame);
+            if (hd_loaded && (frame_count - hd_logged >= 600 || hd_logged == 0)) {
                 log(RETRO_LOG_DEBUG, "HD pack: %d of %d tiles drawn with HD art this frame",
                     hd_matcher.matched(), hd_matcher.looked_up());
                 hd_logged = frame_count;
             }
-            presenter.present_log(frame_log, nullptr, &hd_refs);
+            presenter.present_log(frame_log, nullptr, &hd_frame);
             video_cb(RETRO_HW_FRAME_BUFFER_VALID, presenter.width(), presenter.height(), 0);
             return;
         }
@@ -207,6 +244,53 @@ void choose_ppu_outputs() {
     ppu.set_draw_pixels(!gpu || gpu_check || !was_logging);
 }
 
+// <system folder>/<sub>/<ROM file name without extension><suffix>, or ""
+// if the frontend gives no system folder or no name. Frontends that hand
+// over the ROM's bytes (need_fullpath is false) may give no path, as
+// Arcadia does; GET_GAME_INFO_EXT still names the game there.
+std::string game_file(const char* rom_path, const char* sub, const char* suffix) {
+    const char* system = nullptr;
+    if (!environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &system) || !system) return "";
+    std::string name;
+    const retro_game_info_ext* ext = nullptr;
+    if (environ_cb(RETRO_ENVIRONMENT_GET_GAME_INFO_EXT, &ext) && ext && ext->name && *ext->name) {
+        name = ext->name;
+    } else if (rom_path && *rom_path) {
+        name = rom_path;
+        const size_t slash = name.find_last_of("/\\");
+        if (slash != std::string::npos) name = name.substr(slash + 1);
+        const size_t dot = name.find_last_of('.');
+        if (dot != std::string::npos) name = name.substr(0, dot);
+    } else {
+        return "";
+    }
+    return std::string(system) + "/" + sub + "/" + name + suffix;
+}
+
+// Finds and loads the game's effect manifest (or the all-sprites default).
+void load_effects(const char* rom_path) {
+    effects_loaded = false;
+    effects = nespire::EffectManifest{};
+    if (!use_vulkan || want_shadows == Shadows::Off) return;
+    if (want_shadows == Shadows::AllSprites) {
+        effects = nespire::EffectManifest::sprite_shadows();
+        effects_loaded = true;
+        log(RETRO_LOG_INFO, "drop shadows on every sprite");
+        return;
+    }
+    const char* env = std::getenv("NESPIRE_MANIFEST");
+    const std::string path = env ? env : game_file(rom_path, "NESpire", ".toml");
+    if (path.empty()) return;
+    std::string error;
+    if (!effects.load(path, error)) {
+        if (env || error.rfind("cannot open", 0) != 0) log(RETRO_LOG_WARN, "effect manifest not loaded: %s", error.c_str());
+        effects = nespire::EffectManifest{};
+        return;
+    }
+    effects_loaded = effects.shadow();
+    log(RETRO_LOG_INFO, "effect manifest %s: drop shadows %s", path.c_str(), effects_loaded ? "on" : "off");
+}
+
 // Finds and loads the game's HD pack, if HD packs are on and there is one.
 void load_hd_pack(const char* rom_path) {
     hd_loaded = false;
@@ -216,17 +300,14 @@ void load_hd_pack(const char* rom_path) {
     if (const char* env = std::getenv("NESPIRE_HD_PACK")) {
         path = env;
     } else {
-        const char* system = nullptr;
-        if (!rom_path || !environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &system) || !system) return;
-        std::string name = rom_path;
-        const size_t slash = name.find_last_of("/\\");
-        if (slash != std::string::npos) name = name.substr(slash + 1);
-        const size_t dot = name.find_last_of('.');
-        if (dot != std::string::npos) name = name.substr(0, dot);
-        path = std::string(system) + "/HdPacks/" + name;
+        path = game_file(rom_path, "HdPacks", "");
+        if (path.empty()) {
+            log(RETRO_LOG_DEBUG, "no HD pack: the frontend gave no ROM name");
+            return;
+        }
     }
     std::string error;
-    if (!hd_pack.load(path, error)) {
+    if (!hd_pack.load(path, error, hd_max_scale)) {
         // No pack is the normal case; only say why when one was named.
         if (std::getenv("NESPIRE_HD_PACK")) log(RETRO_LOG_WARN, "HD pack not loaded: %s", error.c_str());
         else log(RETRO_LOG_DEBUG, "no HD pack at %s (%s)", path.c_str(), error.c_str());
@@ -234,9 +315,12 @@ void load_hd_pack(const char* rom_path) {
         return;
     }
     const auto& st = hd_pack.stats();
-    log(RETRO_LOG_INFO, "HD pack %s: scale %d, %d tiles (%u distinct art tiles), %d lines skipped, %d bad",
-        hd_pack.folder().c_str(), hd_pack.scale(), st.tiles, hd_pack.atlas_tiles(), st.skipped,
-        st.bad_lines);
+    log(RETRO_LOG_INFO,
+        "HD pack %s: scale %d (pack's own %d), %d tiles (%d with conditions, %u distinct art tiles), %d conditions, "
+        "%d backgrounds, %d lines skipped, %d bad, %d unknown condition names",
+        hd_pack.folder().c_str(), hd_pack.scale(), hd_pack.native_scale(), st.tiles, st.conditional, hd_pack.atlas_tiles(), st.conditions,
+        st.backgrounds, st.skipped, st.bad_lines, st.unknown_conditions);
+    for (const std::string& name : st.missing_images) log(RETRO_LOG_WARN, "HD pack: cannot read %s", name.c_str());
     hd_loaded = true;
 }
 
@@ -271,6 +355,8 @@ RETRO_API void retro_set_environment(retro_environment_t cb) {
     static const retro_variable vars[] = {
         {"nespire_renderer", "Renderer; GPU|Reference (CPU)"},
         {"nespire_hd_packs", "HD packs (applies when a game is loaded); enabled|disabled"},
+        {"nespire_hd_scale", "HD pack scale limit (auto: 2x on ARM); auto|native|4|3|2|1"},
+        {"nespire_shadows", "Drop shadows (applies when a game is loaded); manifest|all sprites|off"},
         {"nespire_gpu_check", "Check GPU frames against the reference PPU (debug, slower); disabled|enabled"},
         {nullptr, nullptr},
     };
@@ -344,6 +430,20 @@ RETRO_API bool retro_load_game(const retro_game_info* game) {
     read_options();
     check_reported = check_logged = 0;
     load_hd_pack(game->path);
+    load_effects(game->path);
+    hd_peek = [](uint32_t addr) -> uint8_t {
+        if (!(addr & 0x80000000u)) return console.peek(uint16_t(addr));
+        const nespire::FrameLog& snap = console.ppu().frame_log();
+        addr &= 0x3FFF;
+        if (addr >= 0x3F00) return snap.palette[addr & 0x1F];
+        if (addr >= 0x2000) {
+            const unsigned quadrant = (addr >> 10) & 3;
+            return snap.nametables[(console.mapper()->nt_page(quadrant) * 0x400 + (addr & 0x3FF)) & 0xFFF];
+        }
+        const auto& chr = console.mapper()->chr();
+        const uint32_t physical = console.mapper()->chr_physical(uint16_t(addr));
+        return physical < chr.size() ? chr[physical] : 0;
+    };
     return true;
 }
 
@@ -354,6 +454,8 @@ RETRO_API void retro_unload_game(void) {
     loaded = false;
     hd_loaded = false;
     hd_pack = nespire::HdPack{};
+    effects_loaded = false;
+    effects = nespire::EffectManifest{};
     console = nespire::Console{};
     cartridge = nespire::Cartridge{};
 }
