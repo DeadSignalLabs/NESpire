@@ -21,6 +21,26 @@ size_t nes2_ram_size(uint8_t shift) { return shift ? (size_t(64) << shift) : 0; 
 
 }  // namespace
 
+const char* console_type_name(ConsoleType c) {
+    switch (c) {
+    case ConsoleType::Nes: return "NES";
+    case ConsoleType::VsSystem: return "Vs. System";
+    case ConsoleType::Playchoice10: return "PlayChoice-10";
+    case ConsoleType::DecimalFamiclone: return "famiclone with decimal mode";
+    case ConsoleType::EpsmNes: return "NES with EPSM";
+    case ConsoleType::Vt01: return "VT01";
+    case ConsoleType::Vt02: return "VT02";
+    case ConsoleType::Vt03: return "VT03";
+    case ConsoleType::Vt09: return "VT09";
+    case ConsoleType::Vt32: return "VT32";
+    case ConsoleType::Vt369: return "VT369";
+    case ConsoleType::Um6578: return "UM6578";
+    case ConsoleType::FamicomNetwork: return "Famicom Network System";
+    case ConsoleType::Unknown: break;
+    }
+    return "unknown console";
+}
+
 bool load_cartridge(const uint8_t* data, size_t size, Cartridge& out, std::string& error) {
     if (size < 16 || data[0] != 'N' || data[1] != 'E' || data[2] != 'S' || data[3] != 0x1A) {
         error = "not an iNES or NES 2.0 image";
@@ -39,6 +59,11 @@ bool load_cartridge(const uint8_t* data, size_t size, Cartridge& out, std::strin
     if (cart.nes2) {
         cart.mapper = uint16_t((h[6] >> 4) | (h[7] & 0xF0) | ((h[8] & 0x0F) << 8));
         cart.submapper = h[8] >> 4;
+        const unsigned type = h[7] & 0x03;
+        const unsigned extended = h[13] & 0x0F;
+        cart.console = type < 3 ? ConsoleType(type)
+                     : extended <= unsigned(ConsoleType::FamicomNetwork) ? ConsoleType(extended)
+                                                                         : ConsoleType::Unknown;
         if (!nes2_rom_size(h[4], h[9] & 0x0F, 16384, prg_size) ||
             !nes2_rom_size(h[5], h[9] >> 4, 8192, chr_size)) {
             error = "bad NES 2.0 ROM size";

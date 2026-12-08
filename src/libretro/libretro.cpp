@@ -409,8 +409,9 @@ RETRO_API bool retro_load_game(const retro_game_info* game) {
         log(RETRO_LOG_ERROR, "cannot load ROM: %s", error.c_str());
         return false;
     }
-    log(RETRO_LOG_INFO, "%s, mapper %u.%u, PRG %zu KB, CHR %s %zu KB",
-        cartridge.nes2 ? "NES 2.0" : "iNES", cartridge.mapper, cartridge.submapper,
+    log(RETRO_LOG_INFO, "%s, %s, mapper %u.%u, PRG %zu KB, CHR %s %zu KB",
+        cartridge.nes2 ? "NES 2.0" : "iNES", nespire::console_type_name(cartridge.console),
+        cartridge.mapper, cartridge.submapper,
         cartridge.prg.size() / 1024, cartridge.chr.empty() ? "RAM" : "ROM",
         (cartridge.chr.empty() ? cartridge.chr_ram_size : cartridge.chr.size()) / 1024);
 

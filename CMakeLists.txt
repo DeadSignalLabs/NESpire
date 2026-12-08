@@ -156,6 +156,14 @@ if(NESPIRE_BUILD_TESTS)
   endif()
   add_test(NAME mapper_test COMMAND mapper_test)
 
+  # iNES / NES 2.0 header parsing, on synthetic images (needs no data).
+  add_executable(cartridge_test tests/cartridge_test.cpp)
+  target_link_libraries(cartridge_test PRIVATE nespire_core)
+  if(NOT MSVC)
+    target_compile_options(cartridge_test PRIVATE -Wall -Wextra)
+  endif()
+  add_test(NAME cartridge_test COMMAND cartridge_test)
+
   # Draws ROMs with the frame log (on the CPU and with the GPU compose pass)
   # and compares every frame with the reference PPU. Loads libvulkan at run
   # time; with no Vulkan device it checks the CPU compose only.
