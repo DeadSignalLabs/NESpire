@@ -148,6 +148,14 @@ if(NESPIRE_BUILD_TESTS)
            COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_test_roms.sh"
                    "$<TARGET_FILE:rom_test>" "${NESPIRE_TEST_ROM_DIR}")
 
+  # Boards no test ROM covers, checked on synthetic ROMs (needs no data).
+  add_executable(mapper_test tests/mapper_test.cpp)
+  target_link_libraries(mapper_test PRIVATE nespire_core)
+  if(NOT MSVC)
+    target_compile_options(mapper_test PRIVATE -Wall -Wextra)
+  endif()
+  add_test(NAME mapper_test COMMAND mapper_test)
+
   # Draws ROMs with the frame log (on the CPU and with the GPU compose pass)
   # and compares every frame with the reference PPU. Loads libvulkan at run
   # time; with no Vulkan device it checks the CPU compose only.
