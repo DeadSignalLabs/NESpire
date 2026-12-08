@@ -40,9 +40,19 @@ public:
     // Every PPU bus address (MMC3 watches A12; MMC2/MMC4 latch on tiles),
     // with the PPU's running dot count, for boards that time the bus.
     virtual void ppu_address(uint16_t /*addr*/, uint64_t /*dot*/) {}
+    // Once per rendered line (visible and pre-render) at dot 256, while
+    // rendering is on: the HSYNC clock some boards count lines with.
+    virtual void hblank() {}
     // Once per CPU cycle, for boards with cycle-counting IRQs.
     virtual void cpu_cycle() {}
     virtual bool irq() const { return false; }
+
+    // The VT02/VT03 chip's registers at $2010-$201F (mirrored every $20 up
+    // to $3FFF), which only OneBus boards have; the console sends that range
+    // here instead of to the PPU when has_vt_registers() is true.
+    virtual bool has_vt_registers() const { return false; }
+    virtual uint8_t vt_read(uint16_t /*addr*/, uint8_t open_bus) { return open_bus; }
+    virtual void vt_write(uint16_t /*addr*/, uint8_t /*v*/) {}
 
     // Board registers and RAM. Overrides call the base first.
     virtual void serialize(State& s);

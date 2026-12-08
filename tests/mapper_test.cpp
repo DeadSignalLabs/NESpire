@@ -6,6 +6,11 @@
 // AxROM (mapper 7): 32 KB PRG banking and its wrap, the one-screen
 // nametable page, open bus below $8000, CHR RAM, bus conflicts only on
 // NES 2.0 submapper 2 (AMROM), and a save-state round trip.
+//
+// OneBus (mapper 256, VT02/VT03): PRG banking through $4107-$410B and the
+// MMC3-style $8000 registers, CHR banking through $2012-$2017 and $201A,
+// mirroring, the line IRQ on A12 and on HSYNC, register readback, a save
+// state, and the console sending $2010-$201F (and mirrors) to the board.
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -13,6 +18,7 @@
 #include <vector>
 
 #include "core/cartridge.h"
+#include "core/console.h"
 #include "core/mapper.h"
 #include "core/state.h"
 
@@ -120,10 +126,188 @@ void axrom() {
     CHECK(an->cpu_read(0x8000, 0) == 0xA2);
 }
 
+// A 256 KB OneBus image (NES 2.0, VT03). Every byte is the number of its
+// 1 KB page, so a read names the page it came from. The last bank holds
+// `code` at $E000 and the reset vector pointing there.
+std::vector<uint8_t> onebus_image(const std::vector<uint8_t>& code) {
+    const size_t size = 256 * 1024;
+    std::vector<uint8_t> rom(16 + size, 0);
+    rom[0] = 'N'; rom[1] = 'E'; rom[2] = 'S'; rom[3] = 0x1A;
+    rom[4] = 16;     // PRG in 16 KB units
+    rom[7] = 0x0B;   // NES 2.0, extended console type
+    rom[8] = 0x01;   // mapper 256
+    rom[13] = 0x07;  // VT03
+    for (size_t i = 0; i < size; ++i) rom[16 + i] = uint8_t(i >> 10);
+    uint8_t* last = &rom[16 + size - 0x2000];
+    for (size_t i = 0; i < code.size(); ++i) last[i] = code[i];
+    last[0x1FFC] = 0x00;
+    last[0x1FFD] = 0xE0;
+    return rom;
+}
+
+std::unique_ptr<Mapper> make_onebus(const std::vector<uint8_t>& code = {}) {
+    const std::vector<uint8_t> rom = onebus_image(code);
+    Cartridge cart;
+    std::string error;
+    if (!load_cartridge(rom.data(), rom.size(), cart, error)) {
+        std::printf("FAIL load: %s\n", error.c_str());
+        ++failures;
+        return nullptr;
+    }
+    auto m = create_mapper(cart, error);
+    if (!m) {
+        std::printf("FAIL create: %s\n", error.c_str());
+        ++failures;
+    }
+    return m;
+}
+
+// One A12 rise after it has been low long enough for the filter.
+void a12_rise(Mapper& m, uint64_t& dot) {
+    m.ppu_address(0x0000, dot);
+    dot += 20;
+    m.ppu_address(0x1000, dot);
+    dot += 20;
+}
+
+void onebus() {
+    auto m = make_onebus();
+    if (!m) return;
+    CHECK(m->has_vt_registers());
+
+    // Power-on: $4107=0, $4108=1, $C000 and $E000 the last two banks.
+    CHECK(m->cpu_read(0x8100, 0) == 0);
+    CHECK(m->cpu_read(0xA100, 0) == 8);
+    CHECK(m->cpu_read(0xC100, 0) == 240);
+    CHECK(m->cpu_read(0xE100, 0) == 248);
+    CHECK(m->cpu_read(0x4108, 0) == 1);
+    CHECK(m->cpu_read(0x4109, 0) == 2);
+    CHECK(m->cpu_read(0x410C, 0x5A) == 0x5A);   // past the registers: open bus
+
+    m->cpu_write(0x4107, 5);
+    CHECK(m->cpu_read(0x8000, 0) == 40);
+
+    // MMC3 registers: select R6 with the PRG swap, then bank 3.
+    m->cpu_write(0x8000, 0x46);
+    m->cpu_write(0x8001, 3);
+    CHECK(m->cpu_read(0x4105, 0) == 0x46);
+    CHECK(m->cpu_read(0x8000, 0) == 240);   // fixed second-last
+    CHECK(m->cpu_read(0xC000, 0) == 24);
+    // $410B bit 6: $4109 banks $8000 even with the swap.
+    m->cpu_write(0x410B, 0x40);
+    CHECK(m->cpu_read(0x8000, 0) == 16);    // $4109 = 2
+    m->cpu_write(0x410B, 0x00);
+    m->cpu_write(0x8000, 0x00);
+
+    // $410B mode 3: three bank bits from the register, the rest from $410A.
+    m->cpu_write(0x410B, 0x03);
+    m->cpu_write(0x410A, 0x10);
+    CHECK(m->cpu_read(0xA000, 0) == 136);   // $10 | (1 & 7) = bank 17
+    CHECK(m->cpu_read(0xE100, 0) == 184);   // $10 | 7 = bank 23
+    m->cpu_write(0x410B, 0x00);
+    m->cpu_write(0x410A, 0x00);
+
+    // CHR: $2016 is a 2 KB bank at $0000, $2012 1 KB at $1000.
+    m->vt_write(0x2016, 4);
+    m->vt_write(0x2012, 9);
+    CHECK(m->chr_read(0x0000) == 4);
+    CHECK(m->chr_read(0x0400) == 5);
+    CHECK(m->chr_read(0x1000) == 9);
+    CHECK(m->vt_read(0x2016, 0) == 4);
+    // Through the MMC3 registers with the CHR swap: R0 lands at $1000.
+    m->cpu_write(0x8000, 0x80);
+    m->cpu_write(0x8001, 10);
+    CHECK(m->vt_read(0x2016, 0) == 10);
+    CHECK(m->chr_read(0x1000) == 10);
+    CHECK(m->chr_read(0x1400) == 11);
+    CHECK(m->chr_read(0x0000) == 9);
+    // $201A mode 2: its top two bits replace VA17-VA16.
+    m->vt_write(0x201A, 0x82);
+    CHECK(m->chr_read(0x1000) == 0x8A);
+    m->vt_write(0x201A, 0x00);
+    CHECK(m->vt_read(0x201C, 0x33) == 0x33);   // light gun: open bus
+
+    // Mirroring: $4106 bit 0 and $A000.
+    m->cpu_write(0x4106, 0);
+    CHECK(m->nt_page(1) == 1 && m->nt_page(2) == 0);   // vertical
+    m->cpu_write(0xA000, 1);
+    CHECK(m->nt_page(1) == 0 && m->nt_page(2) == 1);   // horizontal
+    CHECK(m->cpu_read(0x4106, 0) == 1);
+
+    // IRQ on A12: reload value 2, so the third rise reaches 0.
+    uint64_t dot = 0;
+    m->cpu_write(0x4101, 2);
+    m->cpu_write(0x4102, 0);
+    m->cpu_write(0x4104, 0);
+    a12_rise(*m, dot);
+    a12_rise(*m, dot);
+    CHECK(!m->irq());
+    a12_rise(*m, dot);
+    CHECK(m->irq());
+    m->cpu_write(0xE000, 0);   // MMC3-style disable acknowledges
+    CHECK(!m->irq());
+    // HSYNC clock ($410B bit 7): A12 rises no longer count.
+    m->cpu_write(0x410B, 0x80);
+    m->cpu_write(0xC001, 0);
+    m->cpu_write(0xE001, 0);
+    for (int i = 0; i < 5; ++i) a12_rise(*m, dot);
+    CHECK(!m->irq());
+    m->hblank();
+    m->hblank();
+    CHECK(!m->irq());
+    m->hblank();
+    CHECK(m->irq());
+    m->cpu_write(0x4103, 0);
+    CHECK(!m->irq());
+
+    // Save state round trip.
+    m->cpu_write(0x4107, 7);
+    std::vector<uint8_t> saved;
+    State save = State::saver(saved);
+    m->serialize(save);
+    m->cpu_write(0x4107, 1);
+    m->vt_write(0x2012, 0);
+    State load = State::loader(saved.data(), saved.size());
+    m->serialize(load);
+    CHECK(load.ok());
+    CHECK(m->cpu_read(0x8000, 0) == 56);
+    CHECK(m->vt_read(0x2012, 0) == 9);
+
+    // Scrambled-register submappers aren't supported.
+    std::vector<uint8_t> rom = onebus_image({});
+    rom[8] = 0x11;
+    Cartridge cart;
+    std::string error;
+    CHECK(load_cartridge(rom.data(), rom.size(), cart, error));
+    CHECK(!create_mapper(cart, error));
+}
+
+void onebus_console() {
+    // LDA #$07, STA $2036 ($2016 through a $20 mirror), LDA #$80,
+    // STA $3FF0 ($2010's last mirror), STA $2008 (nothing there), JMP *.
+    const std::vector<uint8_t> code = {0xA9, 0x07, 0x8D, 0x36, 0x20, 0xA9, 0x80, 0x8D,
+                                       0xF0, 0x3F, 0x8D, 0x08, 0x20, 0x4C, 0x0D, 0xE0};
+    const std::vector<uint8_t> rom = onebus_image(code);
+    Cartridge cart;
+    std::string error;
+    Console console;
+    if (!load_cartridge(rom.data(), rom.size(), cart, error) || !console.load(cart, error)) {
+        std::printf("FAIL console load: %s\n", error.c_str());
+        ++failures;
+        return;
+    }
+    console.run_frame();
+    CHECK(console.mapper()->vt_read(0x2016, 0) == 7);
+    CHECK(console.mapper()->vt_read(0x2010, 0) == 0x80);
+    CHECK(console.mapper()->vt_read(0x2018, 0) == 0);
+}
+
 }  // namespace
 
 int main() {
     axrom();
+    onebus();
+    onebus_console();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
         return 1;

@@ -238,7 +238,10 @@ void present_frame() {
 // and for the one frame it takes a newly started log to become complete.
 void choose_ppu_outputs() {
     nespire::Ppu& ppu = console.ppu();
-    const bool gpu = want_gpu && use_vulkan && presenter.ready() && presenter.gpu_ready();
+    // VT02/VT03 (OneBus) games are drawn by the reference PPU only: the frame
+    // log doesn't describe their video modes.
+    const bool vt = console.mapper() && console.mapper()->has_vt_registers();
+    const bool gpu = want_gpu && !vt && use_vulkan && presenter.ready() && presenter.gpu_ready();
     const bool was_logging = ppu.frame_log_on();
     ppu.set_frame_log(gpu);
     ppu.set_draw_pixels(!gpu || gpu_check || !was_logging);

@@ -614,6 +614,7 @@ void Ppu::step() {
             if (dot_ == overflow_dot_) overflow_ = true;
             if (dot_ == 256) overflow_dot_ = -1;
             if (dot_ == 256) increment_y();
+            if (dot_ == 256) mapper_->hblank();
             if (dot_ == 257) {
                 load_background_shifters();
                 v_ = uint16_t((v_ & ~0x041F) | (t_ & 0x041F));   // copy horizontal bits

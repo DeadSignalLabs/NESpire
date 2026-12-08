@@ -7,6 +7,7 @@ bool Console::load(const Cartridge& cart, std::string& error) {
     if (!mapper_) return false;
     state_tag_ = uint32_t(cart.mapper) | uint32_t(cart.submapper) << 12 |
                  uint32_t(cart.prg.size() / 0x4000) << 16;
+    vt_ = mapper_->has_vt_registers();
     ppu_.attach(mapper_.get());
     power();
     return true;
@@ -156,7 +157,10 @@ uint8_t Console::read(uint16_t addr) {
     if (addr < 0x2000) {
         v = ram_[addr & 0x7FF];
     } else if (addr < 0x4000) {
-        v = ppu_.read_register(addr);
+        // VT chips: PPU registers repeat every $20, their own sit at $10-$1F.
+        if (!vt_ || (addr & 0x18) == 0) v = ppu_.read_register(addr);
+        else if (addr & 0x10) v = mapper_->vt_read(0x2000 | (addr & 0x1F), open_bus_);
+        else v = open_bus_;
     } else if (addr == 0x4016 || addr == 0x4017) {
         const int port = addr & 1;
         if (strobe_) shift_[port] = buttons_[port];
@@ -180,7 +184,8 @@ void Console::write(uint16_t addr, uint8_t v) {
     if (addr < 0x2000) {
         ram_[addr & 0x7FF] = v;
     } else if (addr < 0x4000) {
-        ppu_.write_register(addr, v);
+        if (!vt_ || (addr & 0x18) == 0) ppu_.write_register(addr, v);
+        else if (addr & 0x10) mapper_->vt_write(0x2000 | (addr & 0x1F), v);
     } else if (addr < 0x4014 || addr == 0x4015 || addr == 0x4017) {
         apu_.write(addr, v);
     } else if (addr == 0x4014) {

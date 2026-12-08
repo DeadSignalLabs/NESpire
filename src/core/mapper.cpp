@@ -497,6 +497,176 @@ bool is_mmc6(const Cartridge& cart) {
     }
 }
 
+// Mapper 256: V.R. Technology OneBus, the VT02/VT03 NES-on-a-chip. One ROM
+// holds program and graphics, and the chip banks both: registers $4100-
+// $410B for PRG, outer bank and the line IRQ, $2012-$201A for graphics.
+// An MMC3-like register set at $8000-$FFFF writes the same registers.
+// Follows MAME's nes_vt_soc.cpp, unscrambled registers only (submapper 0).
+// The IRQ counter follows MMC3 rules, clocked by PPU A12 rises or, with
+// $410B bit 7, by HSYNC.
+//
+// Not here yet: the $2010/$2011 video modes (4bpp, extended addressing),
+// the VT DMA modes ($4034) and the second APU.
+class OneBus final : public Mapper {
+public:
+    explicit OneBus(const Cartridge& cart) : Mapper(cart) {
+        // The one ROM, PRG then CHR if the image splits them. It lives in
+        // chr_ so chr_physical() addresses index chr(), as the PPU expects.
+        chr_ = prg_;
+        chr_.insert(chr_.end(), cart.chr.begin(), cart.chr.end());
+        chr_is_ram_ = false;
+        prg_.clear();
+        prg_.shrink_to_fit();
+        if (prg_ram_.empty()) prg_ram_.assign(8192, 0);
+    }
+
+    uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
+        if (addr >= 0x8000) return chr_[prg_physical(addr)];
+        if (addr >= 0x6000) return prg_ram_[(addr - 0x6000) % prg_ram_.size()];
+        if (addr >= 0x4100 && addr <= 0x410B) return r_[addr & 0xF];
+        return open_bus;
+    }
+    uint8_t cpu_peek(uint16_t addr) override { return cpu_read(addr, 0); }
+
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr >= 0x8000) {
+            if (!(r_[0xB] & 0x08)) mmc3_write(addr, v);   // else a write to ROM
+        } else if (addr >= 0x6000) {
+            prg_ram_[(addr - 0x6000) % prg_ram_.size()] = v;
+        } else if (addr >= 0x4100 && addr <= 0x410B) {
+            reg_write(addr & 0xF, v);
+        }
+    }
+
+    bool has_vt_registers() const override { return true; }
+    uint8_t vt_read(uint16_t addr, uint8_t open_bus) override {
+        const unsigned i = addr & 0xF;
+        return i <= 0xA ? vt_[i] : open_bus;   // $201B-$201F: light gun, none here
+    }
+    void vt_write(uint16_t addr, uint8_t v) override {
+        const unsigned i = addr & 0xF;
+        if (i <= 0xA && i != 0x9) vt_[i] = v;   // $2019 resets the light gun
+    }
+
+    uint8_t chr_read(uint16_t addr) override { return chr_[chr_physical(addr)]; }
+    void chr_write(uint16_t, uint8_t) override {}
+    uint32_t chr_physical(uint16_t addr) const override {
+        addr &= 0x1FFF;
+        // 1 KB slot, with $4105 bit 7 swapping the halves as MMC3's $8000
+        // bit 7 does. Slots 0-3 take 2 KB banks from $2016/$2017, 4-7 1 KB
+        // banks from $2012-$2015.
+        const unsigned slot = ((addr >> 10) & 7) ^ ((r_[5] & 0x80) ? 4 : 0);
+        const unsigned a10 = (addr >> 10) & 1;
+        unsigned va;   // VA17-VA10
+        if (slot < 4) va = (vt_[6 + (slot >> 1)] & 0xFE) | a10;
+        else va = vt_[2 + (slot - 4)];
+        // $201A bits 0-2 let its high bits replace the top of VA17-VA10.
+        static constexpr uint8_t kOuterMask[8] = {0x00, 0x80, 0xC0, 0x00, 0xE0, 0xF0, 0xF8, 0x00};
+        const uint8_t outer = kOuterMask[vt_[0xA] & 7];
+        va = (va & ~outer & 0xFF) | (vt_[0xA] & outer);
+        const uint32_t a = uint32_t(r_[0] & 0x0F) << 21     // VA24-VA21: $4100 low
+                         | uint32_t((vt_[8] >> 4) & 7) << 18   // VA20-VA18: $2018
+                         | uint32_t(va) << 10 | (addr & 0x3FF);
+        return uint32_t(a % chr_.size());
+    }
+    unsigned nt_page(unsigned quadrant) const override {
+        return (r_[6] & 1) ? quadrant >> 1 : quadrant & 1;   // 1 horizontal, 0 vertical
+    }
+
+    void ppu_address(uint16_t addr, uint64_t dot) override {
+        const bool a12 = addr & 0x1000;
+        if (a12 && !a12_) {
+            if (!(r_[0xB] & 0x80) && dot - a12_low_since_ > kA12Filter) clock_counter();
+        } else if (!a12 && a12_) {
+            a12_low_since_ = dot;
+        }
+        a12_ = a12;
+    }
+    void hblank() override {
+        if (r_[0xB] & 0x80) clock_counter();
+    }
+    bool irq() const override { return irq_; }
+
+    void serialize(State& s) override {
+        Mapper::serialize(s);
+        s(r_)(vt_)(select_)(counter_)(reload_)(irq_enabled_)(irq_)(a12_)(a12_low_since_);
+    }
+
+private:
+    static constexpr uint64_t kA12Filter = 10;   // as Mmc3
+
+    // 8 KB bank `bank` through $410B's mask, $410A's inner and $4100's
+    // outer bits, as an 8 KB bank number.
+    unsigned prg_bank(unsigned bank) const {
+        const unsigned outer = unsigned(r_[0] & 0xF0) << 4;
+        const unsigned mode = r_[0xB] & 7;
+        if (mode == 7) return outer + bank;
+        const unsigned inner = 0x3Fu >> mode;   // bank bits $410A doesn't replace
+        return outer + ((r_[0xA] & ~inner & 0xFF) | (bank & inner));
+    }
+    uint32_t prg_physical(uint16_t addr) const {
+        const bool swap = r_[5] & 0x40;                // $8000 <-> $C000, as MMC3
+        const bool four = r_[0xB] & 0x40;              // $4109 banks the other half
+        unsigned bank;
+        switch ((addr >> 13) & 3) {
+        case 0: bank = (four || !swap) ? (swap ? r_[9] : r_[7]) : 0xFE; break;
+        case 1: bank = r_[8]; break;
+        case 2: bank = (four || swap) ? (swap ? r_[7] : r_[9]) : 0xFE; break;
+        default: bank = 0xFF; break;
+        }
+        return uint32_t((size_t(prg_bank(bank)) * 0x2000 + (addr & 0x1FFF)) % chr_.size());
+    }
+
+    void reg_write(unsigned i, uint8_t v) {
+        r_[i] = v;
+        switch (i) {
+        case 0x1: break;                                  // IRQ reload value
+        case 0x2: counter_ = 0, reload_ = true; break;    // reload
+        case 0x3: irq_enabled_ = false, irq_ = false; break;
+        case 0x4: irq_enabled_ = true; break;
+        }
+    }
+
+    void mmc3_write(uint16_t addr, uint8_t v) {
+        const bool odd = addr & 1;
+        switch (addr & 0xE000) {
+        case 0x8000:
+            if (!odd) {
+                select_ = v & 7;
+                r_[5] = uint8_t(v & ~0x20);
+            } else if (select_ < 6) {
+                static constexpr uint8_t kChrReg[6] = {4, 5, 0, 1, 2, 3};   // R0-R5 -> $2012+n
+                vt_[2 + kChrReg[select_]] = v;
+            } else {
+                r_[select_ == 6 ? 7 : 8] = v;
+            }
+            break;
+        case 0xA000:
+            if (!odd) r_[6] = uint8_t((r_[6] & 0xFE) | (v & 1));
+            break;   // odd: PRG RAM protect, which the chip doesn't have
+        case 0xC000: reg_write(odd ? 2 : 1, v); break;
+        case 0xE000: reg_write(odd ? 4 : 3, v); break;
+        }
+    }
+
+    void clock_counter() {
+        if (counter_ == 0 || reload_) counter_ = r_[1];
+        else --counter_;
+        if (counter_ == 0 && irq_enabled_) irq_ = true;
+        reload_ = false;
+    }
+
+    // $4100-$410B; power-on values as MAME has them.
+    uint8_t r_[12] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0};
+    // $2010-$201A.
+    uint8_t vt_[11] = {};
+    uint8_t select_ = 0;   // $8000 register select
+    uint8_t counter_ = 0;
+    bool reload_ = false, irq_enabled_ = false, irq_ = false;
+    bool a12_ = false;
+    uint64_t a12_low_since_ = 0;
+};
+
 }  // namespace
 
 std::unique_ptr<Mapper> create_mapper(const Cartridge& cart, std::string& error) {
@@ -507,6 +677,13 @@ std::unique_ptr<Mapper> create_mapper(const Cartridge& cart, std::string& error)
     case 3: return std::make_unique<Cnrom>(cart);
     case 4: return std::make_unique<Mmc3>(cart, is_mmc6(cart));
     case 7: return std::make_unique<Axrom>(cart);
+    case 256:
+        if (cart.submapper != 0) {
+            error = "OneBus (mapper 256) submapper " + std::to_string(cart.submapper) +
+                    " (scrambled registers) is not supported yet";
+            return nullptr;
+        }
+        return std::make_unique<OneBus>(cart);
     default:
         error = "mapper " + std::to_string(cart.mapper) + " is not supported yet";
         return nullptr;
