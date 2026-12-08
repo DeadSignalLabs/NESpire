@@ -273,8 +273,28 @@ void onebus() {
     CHECK(m->cpu_read(0x8000, 0) == 56);
     CHECK(m->vt_read(0x2012, 0) == 9);
 
-    // Scrambled-register submappers aren't supported.
+    // Submapper 3 (Hummer): $2012-$2017 reach the registers in another
+    // order; the MMC3 path is unchanged.
     std::vector<uint8_t> rom = onebus_image({});
+    rom[8] = 0x31;
+    Cartridge hummer_cart;
+    std::string hummer_error;
+    CHECK(load_cartridge(rom.data(), rom.size(), hummer_cart, hummer_error));
+    auto h = create_mapper(hummer_cart, hummer_error);
+    CHECK(h != nullptr);
+    if (h) {
+        h->vt_write(0x2016, 4);              // the register plain $2012 is
+        CHECK(h->chr_read(0x1000) == 4);     // slot 4: 1 KB bank from it
+        h->vt_write(0x2013, 12);             // plain $2016: 2 KB at $0000
+        CHECK(h->chr_read(0x0400) == 13);
+        CHECK(h->vt_read(0x2013, 0) == 12);
+        h->cpu_write(0x8000, 0x01);          // R1: plain $2017, here $2012
+        h->cpu_write(0x8001, 20);
+        CHECK(h->chr_read(0x0800) == 20);
+        CHECK(h->vt_read(0x2012, 0) == 20);
+    }
+
+    // Other scrambled-register submappers aren't supported.
     rom[8] = 0x11;
     Cartridge cart;
     std::string error;

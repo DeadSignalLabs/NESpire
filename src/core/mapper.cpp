@@ -501,7 +501,9 @@ bool is_mmc6(const Cartridge& cart) {
 // holds program and graphics, and the chip banks both: registers $4100-
 // $410B for PRG, outer bank and the line IRQ, $2012-$201A for graphics.
 // An MMC3-like register set at $8000-$FFFF writes the same registers.
-// Follows MAME's nes_vt_soc.cpp, unscrambled registers only (submapper 0).
+// Follows MAME's nes_vt_soc.cpp. Submappers: 0, registers as documented;
+// 3 (Zechess/Hummer Team), $2012-$2017 in another order (MAME's
+// nes_vt02_vt03_soc_hummer_device). The other scrambled boards are not done.
 // The IRQ counter follows MMC3 rules, clocked by PPU A12 rises or, with
 // $410B bit 7, by HSYNC.
 //
@@ -509,7 +511,11 @@ bool is_mmc6(const Cartridge& cart) {
 // the VT DMA modes ($4034) and the second APU.
 class OneBus final : public Mapper {
 public:
-    explicit OneBus(const Cartridge& cart) : Mapper(cart) {
+    // Submappers this class handles.
+    static bool supports(unsigned submapper) { return submapper == 0 || submapper == 3; }
+
+    explicit OneBus(const Cartridge& cart)
+        : Mapper(cart), bank_order_(cart.submapper == 3 ? kHummerOrder : kPlainOrder) {
         // The one ROM, PRG then CHR if the image splits them. It lives in
         // chr_ so chr_physical() addresses index chr(), as the PPU expects.
         chr_ = prg_;
@@ -540,11 +546,11 @@ public:
 
     bool has_vt_registers() const override { return true; }
     uint8_t vt_read(uint16_t addr, uint8_t open_bus) override {
-        const unsigned i = addr & 0xF;
+        const unsigned i = vt_index(addr);
         return i <= 0xA ? vt_[i] : open_bus;   // $201B-$201F: light gun, none here
     }
     void vt_write(uint16_t addr, uint8_t v) override {
-        const unsigned i = addr & 0xF;
+        const unsigned i = vt_index(addr);
         if (i <= 0xA && i != 0x9) vt_[i] = v;   // $2019 resets the light gun
     }
 
@@ -594,6 +600,16 @@ public:
 
 private:
     static constexpr uint64_t kA12Filter = 10;   // as Mmc3
+
+    // Which of the six graphics bank registers (kept at vt_[2..7], in
+    // documented $2012-$2017 order) each address $2012-$2017 reaches.
+    static constexpr uint8_t kPlainOrder[6] = {0, 1, 2, 3, 4, 5};
+    static constexpr uint8_t kHummerOrder[6] = {5, 4, 3, 2, 0, 1};
+
+    unsigned vt_index(uint16_t addr) const {
+        const unsigned i = addr & 0xF;
+        return (i >= 2 && i <= 7) ? 2u + bank_order_[i - 2] : i;
+    }
 
     // 8 KB bank `bank` through $410B's mask, $410A's inner and $4100's
     // outer bits, as an 8 KB bank number.
@@ -656,6 +672,7 @@ private:
         reload_ = false;
     }
 
+    const uint8_t* const bank_order_;
     // $4100-$410B; power-on values as MAME has them.
     uint8_t r_[12] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0};
     // $2010-$201A.
@@ -678,7 +695,7 @@ std::unique_ptr<Mapper> create_mapper(const Cartridge& cart, std::string& error)
     case 4: return std::make_unique<Mmc3>(cart, is_mmc6(cart));
     case 7: return std::make_unique<Axrom>(cart);
     case 256:
-        if (cart.submapper != 0) {
+        if (!OneBus::supports(cart.submapper)) {
             error = "OneBus (mapper 256) submapper " + std::to_string(cart.submapper) +
                     " (scrambled registers) is not supported yet";
             return nullptr;
