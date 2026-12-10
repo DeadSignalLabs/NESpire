@@ -3,6 +3,7 @@
 #include "core/mapper.h"
 
 #include <algorithm>
+#include <iterator>
 
 namespace nespire {
 
@@ -17,8 +18,20 @@ uint8_t reverse_bits(uint8_t b) {
 
 }  // namespace
 
+void Ppu::attach(Mapper* mapper) {
+    mapper_ = mapper;
+    vt_ = mapper && mapper->has_vt_registers();
+}
+
 void Ppu::power() {
     reset();
+    vt_palette_.fill(0);
+    pt_lo2_ = pt_hi2_ = 0;
+    bg_lo2_ = bg_hi2_ = 0;
+    std::fill(std::begin(next_lo2_), std::end(next_lo2_), 0);
+    std::fill(std::begin(next_hi2_), std::end(next_hi2_), 0);
+    std::fill(std::begin(cur_lo2_), std::end(cur_lo2_), 0);
+    std::fill(std::begin(cur_hi2_), std::end(cur_hi2_), 0);
     vblank_ = sprite0_hit_ = overflow_ = false;
     oam_addr_ = 0;
     v_ = 0;
@@ -89,6 +102,41 @@ uint16_t fold_palette(uint16_t addr) {
 
 uint8_t& Ppu::palette_entry(uint16_t addr) { return palette_[fold_palette(addr)]; }
 
+// --- VT02/VT03 ---------------------------------------------------------------
+//
+// As MAME's ppu2c0x_vt.cpp. $2010 (kept by the board) picks the modes: bit
+// 1/2 16-colour background/sprites (two more bitplanes, fetched from the
+// tile's second 16 bytes), bit 4 extended background (the attribute picks
+// graphics, not a palette), bit 7 COLCOMP (12-bit colours). Palette RAM
+// grows to $3F00-$3FFF: pens are 7 bits (bits 0-1 and 5-6 the pixel's
+// planes, 2-3 the palette, 4 sprites), and in COLCOMP mode pen p's colour
+// is $3F00+p (low 6 bits) and $3F80+p (high 6 bits).
+
+uint8_t Ppu::vt_modes() const { return vt_ ? mapper_->vt_read(0x2010, 0) : 0; }
+
+uint8_t Ppu::pattern_read(uint16_t addr, bool sprite, bool high, unsigned ext) {
+    if (!vt_) return bus_read(addr);
+    if (!high) mapper_->ppu_address(addr & 0x1FFF, dots_);
+    return mapper_->vt_pattern_read(addr & 0x1FFF, sprite, high, ext);
+}
+
+uint8_t Ppu::vt_pen_byte(unsigned i) {
+    i &= 0xFF;
+    return i < 0x20 ? palette_entry(uint16_t(i)) : vt_palette_[i - 0x20];
+}
+
+uint16_t Ppu::output(uint8_t pen) {
+    if (vt_ && (vt_modes() & 0x80)) {
+        // Greyscale and emphasis: unknown in this mode, MAME leaves them out.
+        const unsigned c = (vt_pen_byte(pen & 0x7Fu) & 0x3Fu) |
+                           (vt_pen_byte((pen & 0x7Fu) + 0x80u) & 0x3Fu) << 6;
+        return uint16_t(kVtColour | c);
+    }
+    uint8_t colour = vt_pen_byte(pen) & 0x3F;
+    if (mask_ & 0x01) colour &= 0x30;   // greyscale
+    return uint16_t(colour | ((mask_ & 0xE0) << 1));
+}
+
 uint8_t Ppu::bus_read(uint16_t addr) {
     addr &= 0x3FFF;
     mapper_->ppu_address(addr, dots_);
@@ -105,6 +153,8 @@ void Ppu::bus_write(uint16_t addr, uint8_t v) {
     } else if (addr < 0x3F00) {
         const unsigned page = mapper_->nt_page((addr >> 10) & 3);
         vram_[page * 0x400 + (addr & 0x3FF)] = v;
+    } else if (vt_ && (addr & 0xFF) >= 0x20) {
+        vt_palette_[(addr & 0xFF) - 0x20] = v;
     } else {
         const uint16_t entry = fold_palette(addr);
         palette_[entry] = v & 0x3F;
@@ -129,6 +179,7 @@ void Ppu::serialize(State& s) {
     s(next_)(cur_);
     s(oam_)(palette_)(vram_);
     s(draw_armed_)(log_armed_)(line_cpu_from_)(line_rendering_)(prefetch_on_)(prefetch_mixed_);
+    if (vt_) s(vt_palette_)(pt_lo2_)(pt_hi2_)(bg_lo2_)(bg_hi2_)(next_lo2_)(next_hi2_)(cur_lo2_)(cur_hi2_);
     // The log tracks palette changes by version; a loaded palette is one.
     if (s.loading()) ++palette_version_;
 }
@@ -151,15 +202,18 @@ uint8_t Ppu::read_register(uint16_t addr) {
     }
     case 4: {
         uint8_t r = oam_[oam_addr_];
-        if ((oam_addr_ & 3) == 2) r &= 0xE3;   // attribute bits 2-4 don't exist
+        if ((oam_addr_ & 3) == 2 && !vt_) r &= 0xE3;   // bits 2-4 exist only on VT chips
         refresh_latch(r, 0xFF);
         return r;
     }
     case 7: {
         uint8_t r;
         if ((v_ & 0x3FFF) >= 0x3F00) {
-            r = uint8_t((palette_entry(v_) & ((mask_ & 0x01) ? 0x30 : 0x3F)) |
-                        (latch() & 0xC0));
+            if (vt_ && (v_ & 0xFF) >= 0x20)
+                r = vt_palette_[(v_ & 0xFF) - 0x20];
+            else
+                r = uint8_t((palette_entry(v_) & ((mask_ & 0x01) ? 0x30 : 0x3F)) |
+                            (latch() & 0xC0));
             read_buffer_ = bus_read(v_ - 0x1000);   // the nametable byte underneath
         } else {
             r = read_buffer_;
@@ -270,6 +324,8 @@ void Ppu::load_background_shifters() {
     bg_hi_ = uint16_t((bg_hi_ & 0xFF00) | pt_hi_);
     at_lo_ = uint16_t((at_lo_ & 0xFF00) | ((at_bits_ & 1) ? 0xFF : 0x00));
     at_hi_ = uint16_t((at_hi_ & 0xFF00) | ((at_bits_ & 2) ? 0xFF : 0x00));
+    bg_lo2_ = uint16_t((bg_lo2_ & 0xFF00) | pt_lo2_);
+    bg_hi2_ = uint16_t((bg_hi2_ & 0xFF00) | pt_hi2_);
 }
 
 void Ppu::fetch_background() {
@@ -284,11 +340,16 @@ void Ppu::fetch_background() {
         at_bits_ = (at >> shift) & 3;
         break;
     }
-    case 4:
-        pt_lo_ = bus_read(uint16_t(((ctrl_ & 0x10) << 8) + nt_byte_ * 16 + ((v_ >> 12) & 7)));
+    case 4: {
+        const uint16_t addr = uint16_t(((ctrl_ & 0x10) << 8) + nt_byte_ * 16 + ((v_ >> 12) & 7));
+        pt_lo_ = pattern_read(addr, false, false, at_bits_);
+        pt_lo2_ = (vt_modes() & 0x02) ? pattern_read(addr, false, true, at_bits_) : 0;
         break;
-    case 6:
-        pt_hi_ = bus_read(uint16_t(((ctrl_ & 0x10) << 8) + nt_byte_ * 16 + ((v_ >> 12) & 7) + 8));
+    }
+    case 6: {
+        const uint16_t addr = uint16_t(((ctrl_ & 0x10) << 8) + nt_byte_ * 16 + ((v_ >> 12) & 7) + 8);
+        pt_hi_ = pattern_read(addr, false, false, at_bits_);
+        pt_hi2_ = (vt_modes() & 0x02) ? pattern_read(addr, false, true, at_bits_) : 0;
         if (log_on_) {
             // Slots 0-1 are prefetched on the line before; 2-32 come from
             // this line (the tile fetched at dots 249-256 is never shown).
@@ -300,6 +361,7 @@ void Ppu::fetch_background() {
             }
         }
         break;
+    }
     case 7:
         increment_x();
         break;
@@ -384,9 +446,15 @@ void Ppu::fetch_sprite(int slot) {
         // Empty slots still fetch (tile $FF), which mappers see on the bus.
         addr = uint16_t((tall ? 0x1000 : ((ctrl_ & 0x08) << 9)) + 0xFF * 16);
     }
-    uint8_t lo = bus_read(addr);
-    uint8_t hi = bus_read(uint16_t(addr + 8));
-    if (slot >= next_.count) lo = hi = 0;
+    const unsigned ext = slot < next_.count ? (next_.attr[slot] >> 2) & 7 : 0;
+    uint8_t lo = pattern_read(addr, true, false, ext);
+    uint8_t hi = pattern_read(uint16_t(addr + 8), true, false, ext);
+    uint8_t lo2 = 0, hi2 = 0;
+    if (vt_modes() & 0x04) {
+        lo2 = pattern_read(addr, true, true, ext);
+        hi2 = pattern_read(uint16_t(addr + 8), true, true, ext);
+    }
+    if (slot >= next_.count) lo = hi = lo2 = hi2 = 0;
     else if (log_on_) {
         next_.chr[slot] = mapper_->chr_physical(addr);
         mark_chr(next_.chr[slot]);
@@ -394,22 +462,28 @@ void Ppu::fetch_sprite(int slot) {
     if (flip_h) {
         lo = reverse_bits(lo);
         hi = reverse_bits(hi);
+        lo2 = reverse_bits(lo2);
+        hi2 = reverse_bits(hi2);
     }
     next_.lo[slot] = lo;
     next_.hi[slot] = hi;
+    next_lo2_[slot] = lo2;
+    next_hi2_[slot] = hi2;
 }
 
 // --- Output --------------------------------------------------------------------
 
 void Ppu::draw_pixel() {
     const int x = dot_ - 1;
-    uint8_t colour_addr = 0;
+    uint8_t pen = 0;
 
     if (rendering()) {
+        const uint8_t modes = vt_modes();
         uint8_t bg = 0, bg_pal = 0;
         if ((mask_ & 0x08) && (x >= 8 || (mask_ & 0x02))) {
             const int bit = 15 - fine_x_;
             bg = uint8_t((((bg_hi_ >> bit) & 1) << 1) | ((bg_lo_ >> bit) & 1));
+            if (modes & 0x02) bg |= uint8_t((((bg_lo2_ >> bit) & 1) << 5) | (((bg_hi2_ >> bit) & 1) << 6));
             bg_pal = uint8_t((((at_hi_ >> bit) & 1) << 1) | ((at_lo_ >> bit) & 1));
         }
         uint8_t sp = 0, sp_pal = 0;
@@ -418,8 +492,11 @@ void Ppu::draw_pixel() {
             for (int i = 0; i < cur_.count; ++i) {
                 const int off = x - cur_.x[i];
                 if (off < 0 || off > 7) continue;
-                const uint8_t p = uint8_t((((cur_.hi[i] >> (7 - off)) & 1) << 1) |
-                                          ((cur_.lo[i] >> (7 - off)) & 1));
+                uint8_t p = uint8_t((((cur_.hi[i] >> (7 - off)) & 1) << 1) |
+                                    ((cur_.lo[i] >> (7 - off)) & 1));
+                if (modes & 0x04)
+                    p |= uint8_t((((cur_lo2_[i] >> (7 - off)) & 1) << 5) |
+                                 (((cur_hi2_[i] >> (7 - off)) & 1) << 6));
                 if (!p) continue;
                 if (i == 0 && cur_.has_zero && bg && x != 255) sprite0_hit_ = true;
                 sp = p;
@@ -428,16 +505,17 @@ void Ppu::draw_pixel() {
                 break;
             }
         }
-        if (sp && (!bg || !sp_behind)) colour_addr = uint8_t(0x10 | (sp_pal << 2) | sp);
-        else if (bg) colour_addr = uint8_t((bg_pal << 2) | bg);
+        // Pens: sprite 0x10 + palette * 4 + pixel; background palette * 4 +
+        // pixel, except a 16-colour extended background (VT), whose
+        // attribute chose graphics instead.
+        if (sp && (!bg || !sp_behind)) pen = uint8_t(0x10 + (sp_pal << 2) + sp);
+        else if (bg) pen = (modes & 0x12) == 0x12 ? bg : uint8_t((bg_pal << 2) + bg);
     } else if ((v_ & 0x3F00) == 0x3F00) {
         // With rendering off the PPU outputs the palette entry v points at.
-        colour_addr = v_ & 0x1F;
+        pen = v_ & 0x1F;
     }
 
-    uint8_t colour = palette_entry(colour_addr);
-    if (mask_ & 0x01) colour &= 0x30;   // greyscale
-    fb_[scanline_ * kWidth + x] = uint16_t(colour | ((mask_ & 0xE0) << 1));
+    fb_[scanline_ * kWidth + x] = output(pen);
 }
 
 // With drawing off, sprite 0 hit still needs the two pixels it compares.
@@ -449,9 +527,14 @@ void Ppu::check_sprite0() {
     if (off < 0 || off > 7 || x == 255) return;
     if (!(mask_ & 0x10) || (x < 8 && !(mask_ & 0x04))) return;
     if (!(mask_ & 0x08) || (x < 8 && !(mask_ & 0x02))) return;
-    if (!(((cur_.hi[0] | cur_.lo[0]) >> (7 - off)) & 1)) return;
+    const uint8_t modes = vt_modes();
+    uint8_t sp_bits = cur_.hi[0] | cur_.lo[0];
+    if (modes & 0x04) sp_bits |= cur_lo2_[0] | cur_hi2_[0];
+    if (!((sp_bits >> (7 - off)) & 1)) return;
     const int bit = 15 - fine_x_;
-    if (!(((bg_hi_ | bg_lo_) >> bit) & 1)) return;
+    uint16_t bg_bits = bg_hi_ | bg_lo_;
+    if (modes & 0x02) bg_bits |= bg_lo2_ | bg_hi2_;
+    if (!((bg_bits >> bit) & 1)) return;
     sprite0_hit_ = true;
 }
 
@@ -606,6 +689,8 @@ void Ppu::step() {
             if ((dot_ >= 2 && dot_ <= 257) || (dot_ >= 322 && dot_ <= 337)) {
                 bg_lo_ <<= 1;
                 bg_hi_ <<= 1;
+                bg_lo2_ <<= 1;
+                bg_hi2_ <<= 1;
                 at_lo_ <<= 1;
                 at_hi_ <<= 1;
             }
@@ -636,7 +721,11 @@ void Ppu::step() {
             else check_sprite0();
             if (log_on_ && dot_ == 256) log_line_end();
         }
-        if (dot_ == 340) cur_ = next_;
+        if (dot_ == 340) {
+            cur_ = next_;
+            std::copy(std::begin(next_lo2_), std::end(next_lo2_), cur_lo2_);
+            std::copy(std::begin(next_hi2_), std::end(next_hi2_), cur_hi2_);
+        }
     }
 
     if (scanline_ == 241 && dot_ == 1) {

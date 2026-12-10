@@ -10,7 +10,8 @@
 // OneBus (mapper 256, VT02/VT03): PRG banking through $4107-$410B and the
 // MMC3-style $8000 registers, CHR banking through $2012-$2017 and $201A,
 // mirroring, the line IRQ on A12 and on HSYNC, register readback, a save
-// state, and the console sending $2010-$201F (and mirrors) to the board.
+// state, the $2010 video modes' pattern addressing, and the console sending
+// $2010-$201F (and mirrors) to the board.
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -302,6 +303,23 @@ void onebus() {
     CHECK(!create_mapper(cart, error));
 }
 
+// VT pattern addressing ($2010): 16-colour rows take 32 bytes, extended
+// sprites put OAM attribute bits into the address.
+void onebus_video_modes() {
+    auto m = make_onebus();
+    if (!m) return;
+    m->vt_write(0x2012, 4);                                // 1 KB at $1000: page 4
+    CHECK(m->vt_pattern_read(0x1200, false, false, 0) == 4);
+    m->vt_write(0x2010, 0x02);                             // 16-colour background
+    CHECK(m->vt_pattern_read(0x1200, false, false, 0) == 9);   // $1200 -> $2400
+    CHECK(m->vt_pattern_read(0x1200, false, true, 0) == 9);    // planes 2-3: $2410
+    CHECK(m->vt_pattern_read(0x1200, true, false, 0) == 4);    // sprites unaffected
+    m->vt_write(0x2010, 0x08);                             // extended sprites
+    // VA17-VA10 (4) << 13 | EVA (5) << 10 | $200 = $9600: page 37.
+    CHECK(m->vt_pattern_read(0x1200, true, false, 5) == 37);
+    CHECK(m->vt_pattern_read(0x1200, false, false, 5) == 4);   // background unaffected
+}
+
 void onebus_console() {
     // LDA #$07, STA $2036 ($2016 through a $20 mirror), LDA #$80,
     // STA $3FF0 ($2010's last mirror), STA $2008 (nothing there), JMP *.
@@ -327,6 +345,7 @@ void onebus_console() {
 int main() {
     axrom();
     onebus();
+    onebus_video_modes();
     onebus_console();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);

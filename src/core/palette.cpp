@@ -58,4 +58,48 @@ const std::array<Rgb, 64>& ntsc_palette() {
     return palette;
 }
 
+namespace {
+
+std::array<Rgb, 4096> build_vt03() {
+    const double pi = std::acos(-1.0);
+    std::array<Rgb, 4096> out{};
+    for (int c = 0; c < 4096; ++c) {
+        int phase = c & 0xF;
+        int luma = (c >> 4) & 0xF;
+        int chroma = (c >> 8) & 0xF;
+        double phase_offset = -11.0;
+        if (luma < (chroma + 1) >> 1 || luma > 15 - (chroma >> 1)) {
+            // Colours outside the range the data sheet allows wrap around
+            // (seen on hardware, matched to EmuVT).
+            static constexpr int kAltPhase[16] = {13, 7, 8, 9, 10, 11, 12, 1, 2, 3, 4, 5, 6, 0, 14, 15};
+            static constexpr double kAltOffset[16] = {-5, -5, -5, -5, -5, -5, -5, -5,
+                                                      -5, -5, -5, -5, 0,  -5, -5, -5};
+            phase_offset += kAltOffset[phase];
+            phase = kAltPhase[phase];
+            chroma = 16 - chroma;
+            luma = (luma - 8) & 0xF;
+        }
+        const double f_luma = (luma - 4) / 9.625;
+        const double f_chroma = chroma / 18.975;
+        const double angle = ((phase - 2) * 30.0 + phase_offset) * pi / 180.0;
+        double y = f_luma, sat = f_chroma;
+        if (phase == 0 || phase > 12) sat = 0.0;   // greys
+        if (phase == 0) y += f_chroma;              // top of the waveform
+        if (phase == 13) y -= f_chroma;             // bottom of the waveform
+        if (phase >= 14) y = 0.0;                   // always black
+        const double v = std::sin(angle) * sat * 1.05;
+        const double u = std::cos(angle) * sat * 1.05;
+        auto level = [](double x) { return uint8_t(std::clamp(x, 0.0, 1.0) * 255.0); };
+        out[c] = {level(y + 1.1400 * v), level(y - 0.5807 * v - 0.3940 * u), level(y + 2.0290 * u)};
+    }
+    return out;
+}
+
+}  // namespace
+
+const std::array<Rgb, 4096>& vt03_palette() {
+    static const std::array<Rgb, 4096> table = build_vt03();
+    return table;
+}
+
 }  // namespace nespire

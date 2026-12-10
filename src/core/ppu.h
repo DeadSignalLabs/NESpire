@@ -27,7 +27,8 @@ public:
     static constexpr int kWidth = 256;
     static constexpr int kHeight = 240;
 
-    void attach(Mapper* mapper) { mapper_ = mapper; }
+    // Also picks the VT02/VT03 extensions when the board has VT registers.
+    void attach(Mapper* mapper);
     void power();
     void reset();
 
@@ -49,7 +50,10 @@ public:
         return r;
     }
 
-    // 256x240 pixels: bits 0-5 colour index, bits 6-8 emphasis (R, G, B).
+    // 256x240 pixels: bits 0-5 colour index, bits 6-8 emphasis (R, G, B);
+    // or, with bit 15 set (VT03 COLCOMP mode), bits 0-11 a VT03 colour
+    // (vt03_palette() in core/palette.h).
+    static constexpr uint16_t kVtColour = 0x8000;
     // Only complete when drawing was on for the whole frame (frame_drawn()).
     const uint16_t* framebuffer() const { return fb_.data(); }
 
@@ -78,6 +82,11 @@ private:
     void bus_write(uint16_t addr, uint8_t v);
     void idle_bus();
     uint8_t& palette_entry(uint16_t addr);
+    // VT: pattern fetches go through the mapper's VT addressing.
+    uint8_t pattern_read(uint16_t addr, bool sprite, bool high, unsigned ext);
+    uint8_t vt_modes() const;                // $2010, 0 off VT boards
+    uint8_t vt_pen_byte(unsigned i);         // palette RAM byte i ($3F00 + i)
+    uint16_t output(uint8_t pen);            // framebuffer value for a pen
     uint8_t latch() const;
     void refresh_latch(uint8_t v, uint8_t bits);
     bool rendering() const { return (mask_ & 0x18) != 0; }
@@ -168,6 +177,14 @@ private:
     uint32_t palette_version_ = 0;       // bumped on every palette write
     uint32_t logged_palette_version_ = 0;
     std::vector<uint8_t> chr_seen_;      // per physical 1 KB CHR page, this frame
+
+    // VT02/VT03 extensions (vt_ only). Kept out of LineSprites and saved
+    // only for VT boards, so other games' save states keep their layout.
+    bool vt_ = false;
+    std::array<uint8_t, 224> vt_palette_{};   // $3F20-$3FFF, 8 bits, no mirroring
+    uint8_t pt_lo2_ = 0, pt_hi2_ = 0;         // planes 2-3 of the fetched tile
+    uint16_t bg_lo2_ = 0, bg_hi2_ = 0;
+    uint8_t next_lo2_[8]{}, next_hi2_[8]{}, cur_lo2_[8]{}, cur_hi2_[8]{};
 };
 
 }  // namespace nespire

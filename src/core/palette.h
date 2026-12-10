@@ -15,4 +15,9 @@ struct Rgb {
 // 64 colours, emphasis not applied.
 const std::array<Rgb, 64>& ntsc_palette();
 
+// The VT03's own 12-bit colours (its "COLCOMP" mode, $2010 bit 7): bits
+// 0-3 phase, 4-7 luma, 8-11 chroma, decoded as NewRisingSun's formula in
+// MAME (ppu2c0x_vt.cpp) does, wrap-around of out-of-range colours included.
+const std::array<Rgb, 4096>& vt03_palette();
+
 }  // namespace nespire

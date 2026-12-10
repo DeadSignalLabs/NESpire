@@ -52,6 +52,8 @@ std::vector<uint32_t> frame(kWidth * kHeight, 0);
 // XRGB8888 for the software path.
 uint32_t rgba_lut[64];
 uint32_t xrgb_lut[64];
+uint32_t vt_rgba_lut[4096];   // VT03 12-bit colours (framebuffer bit 15)
+uint32_t vt_xrgb_lut[4096];
 // 9-bit pixel value -> RGBA, for the GPU compose pass. Emphasis isn't
 // applied yet, as on the CPU paths.
 uint32_t gpu_lut[512];
@@ -138,6 +140,12 @@ void build_luts() {
         xrgb_lut[i] = uint32_t(c.r) << 16 | uint32_t(c.g) << 8 | c.b;
     }
     for (int i = 0; i < 512; ++i) gpu_lut[i] = rgba_lut[i & 0x3F];
+    const auto& vt = nespire::vt03_palette();
+    for (int i = 0; i < 4096; ++i) {
+        const nespire::Rgb c = vt[i];
+        vt_rgba_lut[i] = 0xFF000000u | uint32_t(c.b) << 16 | uint32_t(c.g) << 8 | c.r;
+        vt_xrgb_lut[i] = uint32_t(c.r) << 16 | uint32_t(c.g) << 8 | c.b;
+    }
 }
 
 void read_options() {
@@ -224,7 +232,9 @@ void present_frame() {
 
     // Reference PPU. Emphasis bits (6-8) aren't applied yet.
     const uint32_t* lut = vulkan ? rgba_lut : xrgb_lut;
-    for (size_t i = 0; i < frame.size(); ++i) frame[i] = lut[fb[i] & 0x3F];
+    const uint32_t* vt_lut = vulkan ? vt_rgba_lut : vt_xrgb_lut;
+    for (size_t i = 0; i < frame.size(); ++i)
+        frame[i] = (fb[i] & nespire::Ppu::kVtColour) ? vt_lut[fb[i] & 0xFFF] : lut[fb[i] & 0x3F];
     if (vulkan) {
         presenter.present(frame.data());
         video_cb(RETRO_HW_FRAME_BUFFER_VALID, presenter.width(), presenter.height(), 0);

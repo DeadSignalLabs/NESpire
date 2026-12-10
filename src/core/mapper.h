@@ -53,6 +53,14 @@ public:
     virtual bool has_vt_registers() const { return false; }
     virtual uint8_t vt_read(uint16_t /*addr*/, uint8_t open_bus) { return open_bus; }
     virtual void vt_write(uint16_t /*addr*/, uint8_t /*v*/) {}
+    // A VT PPU's pattern fetch ($0000-$1FFF), which the chip addresses by
+    // its video modes: `sprite` says which unit fetches, `high` asks for
+    // planes 2-3 of a 16-colour row, `ext` holds the extra address bits the
+    // extended modes use (background: the attribute's palette; sprites: OAM
+    // attribute bits 2-4). The PPU has already put `addr` on the bus.
+    virtual uint8_t vt_pattern_read(uint16_t addr, bool /*sprite*/, bool /*high*/, unsigned /*ext*/) {
+        return chr_read(addr);
+    }
 
     // Board registers and RAM. Overrides call the base first.
     virtual void serialize(State& s);

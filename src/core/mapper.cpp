@@ -507,8 +507,9 @@ bool is_mmc6(const Cartridge& cart) {
 // The IRQ counter follows MMC3 rules, clocked by PPU A12 rises or, with
 // $410B bit 7, by HSYNC.
 //
-// Not here yet: the $2010/$2011 video modes (4bpp, extended addressing),
-// the VT DMA modes ($4034) and the second APU.
+// Pattern fetches follow the $2010 video modes (vt_pattern_read): 16-colour
+// rows take 32 bytes, and the extended modes put palette or OAM bits into
+// the address. Not here yet: the VT DMA modes ($4034) and the second APU.
 class OneBus final : public Mapper {
 public:
     // Submappers this class handles.
@@ -556,8 +557,38 @@ public:
 
     uint8_t chr_read(uint16_t addr) override { return chr_[chr_physical(addr)]; }
     void chr_write(uint16_t, uint8_t) override {}
-    uint32_t chr_physical(uint16_t addr) const override {
-        addr &= 0x1FFF;
+    uint32_t chr_physical(uint16_t addr) const override { return uint32_t(chr_linear(addr) % chr_.size()); }
+
+    uint8_t vt_pattern_read(uint16_t addr, bool sprite, bool high, unsigned ext) override {
+        // $2010: bit 1/2 16-colour background/sprites, bit 4/3 extended
+        // background/sprites, bit 6 the other 16-colour byte order (VT09?).
+        const uint8_t modes = vt_[0];
+        const bool extended = modes & (sprite ? 0x08 : 0x10);
+        const bool wide = modes & (sprite ? 0x04 : 0x02);
+        uint32_t a;
+        if (!extended) {
+            a = chr_linear(addr);
+        } else {
+            unsigned eva = ext & (sprite ? 7 : 3);
+            if (!sprite) {
+                // EVA2: $4106 bit 0 with $2011 bit 1, else $2018 bit 3.
+                const bool bit2 = (vt_[1] & 0x02) ? (r_[6] & 1) : (vt_[8] & 0x08);
+                if (bit2) eva |= 4;
+            }
+            a = uint32_t(r_[0] & 0x0F) << 21 | uint32_t(video_bank(addr & 0x1FFF)) << 13 |
+                uint32_t(eva) << 10 | (addr & 0x3FF);
+        }
+        if (wide) {
+            // 32 bytes a tile: planes 0-1 in the first 16, planes 2-3 after.
+            a = (modes & 0x40) ? (a << 1 | (high ? 1u : 0u))
+                               : ((a & ~0xFu) << 1 | (high ? 0x10u : 0u) | (a & 0xF));
+        }
+        return chr_[a % chr_.size()];
+    }
+
+private:
+    // VA17-VA10 for pattern address `addr`, from the bank registers.
+    unsigned video_bank(uint16_t addr) const {
         // 1 KB slot, with $4105 bit 7 swapping the halves as MMC3's $8000
         // bit 7 does. Slots 0-3 take 2 KB banks from $2016/$2017, 4-7 1 KB
         // banks from $2012-$2015.
@@ -570,11 +601,17 @@ public:
         static constexpr uint8_t kOuterMask[8] = {0x00, 0x80, 0xC0, 0x00, 0xE0, 0xF0, 0xF8, 0x00};
         const uint8_t outer = kOuterMask[vt_[0xA] & 7];
         va = (va & ~outer & 0xFF) | (vt_[0xA] & outer);
-        const uint32_t a = uint32_t(r_[0] & 0x0F) << 21     // VA24-VA21: $4100 low
-                         | uint32_t((vt_[8] >> 4) & 7) << 18   // VA20-VA18: $2018
-                         | uint32_t(va) << 10 | (addr & 0x3FF);
-        return uint32_t(a % chr_.size());
+        return va;
     }
+    // The full pattern address, before wrapping to the ROM size.
+    uint32_t chr_linear(uint16_t addr) const {
+        addr &= 0x1FFF;
+        return uint32_t(r_[0] & 0x0F) << 21          // VA24-VA21: $4100 low
+             | uint32_t((vt_[8] >> 4) & 7) << 18     // VA20-VA18: $2018
+             | uint32_t(video_bank(addr)) << 10 | (addr & 0x3FF);
+    }
+
+public:
     unsigned nt_page(unsigned quadrant) const override {
         return (r_[6] & 1) ? quadrant >> 1 : quadrant & 1;   // 1 horizontal, 0 vertical
     }
