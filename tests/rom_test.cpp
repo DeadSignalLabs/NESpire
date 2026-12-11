@@ -38,9 +38,12 @@ bool write_ppm(const Console& nes, const char* path) {
     if (!f) return false;
     std::fprintf(f, "P6\n%d %d\n255\n", Ppu::kWidth, Ppu::kHeight);
     const auto& pal = ntsc_palette();
+    const auto& vt = vt03_palette();
     const uint16_t* fb = nes.ppu().framebuffer();
     for (int i = 0; i < Ppu::kWidth * Ppu::kHeight; ++i) {
-        const Rgb c = pal[fb[i] & 0x3F];
+        // VT03 games' pixels can be the chip's own 12-bit colours, as the
+        // libretro core draws them.
+        const Rgb c = (fb[i] & Ppu::kVtColour) ? vt[fb[i] & 0xFFF] : pal[fb[i] & 0x3F];
         const uint8_t px[3] = {c.r, c.g, c.b};
         std::fwrite(px, 1, 3, f);
     }
