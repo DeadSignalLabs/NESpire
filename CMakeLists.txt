@@ -93,6 +93,11 @@ endif()
 add_library(nespire_png INTERFACE)
 target_include_directories(nespire_png INTERFACE "${NESPIRE_PNG_INCLUDE}")
 target_link_libraries(nespire_png INTERFACE "${NESPIRE_PNG_LIBRARY}")
+if(MINGW)
+  # A static libpng (MXE) leaves zlib to us.
+  find_package(ZLIB REQUIRED)
+  target_link_libraries(nespire_png INTERFACE ZLIB::ZLIB)
+endif()
 add_library(nespire_hd STATIC src/hd/hd_pack.cpp src/hd/effect_manifest.cpp)
 target_link_libraries(nespire_hd PUBLIC nespire_core nespire_png)
 if(NOT MSVC)
@@ -125,10 +130,16 @@ set_target_properties(nespire_libretro PROPERTIES PREFIX "")
 if(NOT MSVC)
   # {VK_STRUCTURE_TYPE_...} zero-fills the rest; that is the intended idiom.
   target_compile_options(nespire_libretro PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
-  # Export only the retro_* entry points.
-  target_link_options(nespire_libretro PRIVATE
-    "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/libretro/link.T"
-    "-Wl,--no-undefined")
+  if(WIN32)
+    # libretro.h marks the retro_* entry points dllexport, so nothing else
+    # is exported. Static runtime: the DLL needs nothing beside it.
+    target_link_options(nespire_libretro PRIVATE -static)
+  else()
+    # Export only the retro_* entry points.
+    target_link_options(nespire_libretro PRIVATE
+      "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/libretro/link.T"
+      "-Wl,--no-undefined")
+  endif()
 endif()
 
 # --- Tests --------------------------------------------------------------------
