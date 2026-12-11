@@ -99,6 +99,7 @@ private:
     int overflow_scan_dot() const;
     void fetch_sprite(int slot);
     void draw_pixel();
+    uint8_t sprite_pixel(int i, int off, uint8_t modes) const;
     void check_sprite0();
 
     // Frame log.

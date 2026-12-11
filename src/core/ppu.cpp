@@ -106,7 +106,8 @@ uint8_t& Ppu::palette_entry(uint16_t addr) { return palette_[fold_palette(addr)]
 //
 // As MAME's ppu2c0x_vt.cpp. $2010 (kept by the board) picks the modes: bit
 // 1/2 16-colour background/sprites (two more bitplanes, fetched from the
-// tile's second 16 bytes), bit 4 extended background (the attribute picks
+// tile's second 16 bytes), bit 0 those sprite planes as 8 more pixels of
+// width instead of 2 more bits of colour, bit 4 extended background (the attribute picks
 // graphics, not a palette), bit 7 COLCOMP (12-bit colours). Palette RAM
 // grows to $3F00-$3FFF: pens are 7 bits (bits 0-1 and 5-6 the pixel's
 // planes, 2-3 the palette, 4 sprites), and in COLCOMP mode pen p's colour
@@ -473,6 +474,27 @@ void Ppu::fetch_sprite(int slot) {
 
 // --- Output --------------------------------------------------------------------
 
+// The pixel of current-line sprite `i` at column `off`, 0 if transparent or
+// outside the sprite. In VT 16-colour mode ($2010 bit 2) the two extra
+// planes are either two more bits a pixel or, with bit 0 set too, the right
+// half of a 16-pixel-wide 4-colour sprite. Horizontal flip mirrors all 16.
+uint8_t Ppu::sprite_pixel(int i, int off, uint8_t modes) const {
+    const bool extra = modes & 0x04;
+    const bool wide = (modes & 0x05) == 0x05;
+    if (off < 0 || off > (wide ? 15 : 7)) return 0;
+    const int bit = 7 - (off & 7);
+    const auto two = [bit](uint8_t lo, uint8_t hi) {
+        return uint8_t(((hi >> bit) & 1) << 1 | ((lo >> bit) & 1));
+    };
+    if (wide) {
+        const bool flip_h = cur_.attr[i] & 0x40;
+        return ((off >= 8) != flip_h) ? two(cur_lo2_[i], cur_hi2_[i]) : two(cur_.lo[i], cur_.hi[i]);
+    }
+    uint8_t p = two(cur_.lo[i], cur_.hi[i]);
+    if (extra) p |= uint8_t(two(cur_lo2_[i], cur_hi2_[i]) << 5);
+    return p;
+}
+
 void Ppu::draw_pixel() {
     const int x = dot_ - 1;
     uint8_t pen = 0;
@@ -490,13 +512,7 @@ void Ppu::draw_pixel() {
         bool sp_behind = false;
         if ((mask_ & 0x10) && (x >= 8 || (mask_ & 0x04))) {
             for (int i = 0; i < cur_.count; ++i) {
-                const int off = x - cur_.x[i];
-                if (off < 0 || off > 7) continue;
-                uint8_t p = uint8_t((((cur_.hi[i] >> (7 - off)) & 1) << 1) |
-                                    ((cur_.lo[i] >> (7 - off)) & 1));
-                if (modes & 0x04)
-                    p |= uint8_t((((cur_lo2_[i] >> (7 - off)) & 1) << 5) |
-                                 (((cur_hi2_[i] >> (7 - off)) & 1) << 6));
+                const uint8_t p = sprite_pixel(i, x - cur_.x[i], modes);
                 if (!p) continue;
                 if (i == 0 && cur_.has_zero && bg && x != 255) sprite0_hit_ = true;
                 sp = p;
@@ -523,14 +539,11 @@ void Ppu::draw_pixel() {
 void Ppu::check_sprite0() {
     if (sprite0_hit_ || !cur_.has_zero || !rendering()) return;
     const int x = dot_ - 1;
-    const int off = x - cur_.x[0];
-    if (off < 0 || off > 7 || x == 255) return;
+    if (x == 255) return;
     if (!(mask_ & 0x10) || (x < 8 && !(mask_ & 0x04))) return;
     if (!(mask_ & 0x08) || (x < 8 && !(mask_ & 0x02))) return;
     const uint8_t modes = vt_modes();
-    uint8_t sp_bits = cur_.hi[0] | cur_.lo[0];
-    if (modes & 0x04) sp_bits |= cur_lo2_[0] | cur_hi2_[0];
-    if (!((sp_bits >> (7 - off)) & 1)) return;
+    if (!sprite_pixel(0, x - cur_.x[0], modes)) return;
     const int bit = 15 - fine_x_;
     uint16_t bg_bits = bg_hi_ | bg_lo_;
     if (modes & 0x02) bg_bits |= bg_lo2_ | bg_hi2_;
