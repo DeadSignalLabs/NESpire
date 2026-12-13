@@ -19,17 +19,18 @@ void Mapper::serialize(State& s) {
 }
 
 // A board in a VT console's cartridge slot. The slot has only PPU A0-A12,
-// so a 16-colour row's 32-byte tile takes tile number bits 0-6 and the
-// pattern table bit: tile n is at table + 32 n, planes 0-1 in its first
-// 16 bytes, planes 2-3 after, and tiles n and n + $80 are the same. That is
-// what a VT03 console showed from its slot (CarrierPAC,
-// docs/vt03-feasibility.md sections 17.3-17.4, background tiles; sprites
-// assumed alike). The board's own banking then applies, as for any fetch.
-// The extended modes ($2010 bits 3-4) are not known from the slot and are
-// left out.
+// and a 16-colour row's 32-byte tile takes the 2-colour address with its
+// bits 4-8 (tile number bits 0-4) moved up one: bit 4 then picks planes
+// 0-1 or 2-3, A10-A12 stay as they were, and tile number bit 5 is lost.
+// So tile n is at table + (n & $C0) * 16 + (n & $1F) * 32, and tiles n and
+// n ^ $20 are the same. That is what a VT03 console showed from its slot
+// (CarrierPAC, docs/vt03-feasibility.md section 19.9, background tiles;
+// sprites assumed alike). The board's own banking then applies, as for
+// any fetch. The extended modes ($2010 bits 3-4) are not known from the
+// slot and are left out.
 uint8_t Mapper::vt_pattern_read(uint16_t addr, bool sprite, bool high, unsigned /*ext*/) {
     if (!vt_slot_ || !(slot_vt_[0] & (sprite ? 0x04 : 0x02))) return chr_read(addr);
-    return chr_read(uint16_t((addr & 0x1000) | (addr & 0x7F0) << 1 | (high ? 0x10 : 0) | (addr & 0xF)));
+    return chr_read(uint16_t((addr & 0x1C00) | (addr & 0x1F0) << 1 | (high ? 0x10 : 0) | (addr & 0xF)));
 }
 
 unsigned Mapper::nt_page(unsigned quadrant) const {

@@ -391,7 +391,8 @@ void vt_slot() {
     CHECK(m->vt_read(0x2010, 0) == 0x82);
     CHECK(m->vt_pattern_read(0x0123, false, false, 0) == 0x24);    // $0243
     CHECK(m->vt_pattern_read(0x0123, false, true, 0) == 0x25);     // planes 2-3: $0253
-    CHECK(m->vt_pattern_read(0x0923, false, false, 0) == 0x24);    // tile $92 is tile $12
+    CHECK(m->vt_pattern_read(0x0323, false, false, 0) == 0x24);    // tile $32 is tile $12
+    CHECK(m->vt_pattern_read(0x0923, false, false, 0) == 0xA4);    // tile $92: $0A43
     CHECK(m->vt_pattern_read(0x1123, false, false, 0) == 0xA4);    // $1243: the table bit stays
     CHECK(m->vt_pattern_read(0x0123, true, false, 0) == 0x12);     // sprites unaffected
     m->vt_write(0x2010, 0x84);                             // 16-colour sprites
