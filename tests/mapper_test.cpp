@@ -12,6 +12,10 @@
 // mirroring, the line IRQ on A12 and on HSYNC, register readback, a save
 // state, the $2010 video modes' pattern addressing, and the console sending
 // $2010-$201F (and mirrors) to the board.
+//
+// A cartridge slot on a VT console (MMC3, NES 2.0 console type VT03): the
+// $2010 registers held by the board, and 16-colour tiles of 32 bytes with
+// tile number bit 7 lost, through the MMC3's CHR banks.
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -340,6 +344,66 @@ void onebus_console() {
     CHECK(console.mapper()->vt_read(0x2018, 0) == 0);
 }
 
+// An MMC3 image, 32 KB PRG and 8 KB CHR, for a VT03 console's slot when
+// `vt` (else a plain NES). CHR byte i is i >> 4 (the 16-byte row it is
+// in), with bit 7 set in the $1000 half.
+std::unique_ptr<Mapper> make_slot_mmc3(bool vt) {
+    std::vector<uint8_t> rom(16 + 32 * 1024 + 8 * 1024, 0);
+    rom[0] = 'N'; rom[1] = 'E'; rom[2] = 'S'; rom[3] = 0x1A;
+    rom[4] = 2;                    // PRG in 16 KB units
+    rom[5] = 1;                    // CHR in 8 KB units
+    rom[6] = 0x40;                 // mapper 4
+    rom[7] = vt ? 0x0B : 0x08;     // NES 2.0; extended console type
+    if (vt) rom[13] = 0x07;        // VT03
+    uint8_t* chr = &rom[16 + 32 * 1024];
+    for (unsigned i = 0; i < 8 * 1024; ++i) chr[i] = uint8_t((i >> 4) | (i & 0x1000 ? 0x80 : 0));
+    Cartridge cart;
+    std::string error;
+    if (!load_cartridge(rom.data(), rom.size(), cart, error)) {
+        std::printf("FAIL load: %s\n", error.c_str());
+        ++failures;
+        return nullptr;
+    }
+    auto m = create_mapper(cart, error);
+    if (!m) {
+        std::printf("FAIL create: %s\n", error.c_str());
+        ++failures;
+        return nullptr;
+    }
+    // CHR banks R0-R5 as the identity: 2 KB pages 0 and 2, 1 KB pages 4-7.
+    const uint8_t banks[6] = {0, 2, 4, 5, 6, 7};
+    for (uint8_t r = 0; r < 6; ++r) {
+        m->cpu_write(0x8000, r);
+        m->cpu_write(0x8001, banks[r]);
+    }
+    return m;
+}
+
+void vt_slot() {
+    auto nes = make_slot_mmc3(false);
+    if (nes) CHECK(!nes->has_vt_registers());
+    auto m = make_slot_mmc3(true);
+    if (!m) return;
+    CHECK(m->has_vt_registers());
+    // 4-colour: as on an NES. Tile $12 row 3 is $0123.
+    CHECK(m->vt_pattern_read(0x0123, false, false, 0) == 0x12);
+    m->vt_write(0x2010, 0x82);                             // COLCOMP, 16-colour background
+    CHECK(m->vt_read(0x2010, 0) == 0x82);
+    CHECK(m->vt_pattern_read(0x0123, false, false, 0) == 0x24);    // $0243
+    CHECK(m->vt_pattern_read(0x0123, false, true, 0) == 0x25);     // planes 2-3: $0253
+    CHECK(m->vt_pattern_read(0x0923, false, false, 0) == 0x24);    // tile $92 is tile $12
+    CHECK(m->vt_pattern_read(0x1123, false, false, 0) == 0xA4);    // $1243: the table bit stays
+    CHECK(m->vt_pattern_read(0x0123, true, false, 0) == 0x12);     // sprites unaffected
+    m->vt_write(0x2010, 0x84);                             // 16-colour sprites
+    CHECK(m->vt_pattern_read(0x1123, true, true, 0) == 0xA5);      // $1253
+    CHECK(m->vt_pattern_read(0x0123, false, false, 0) == 0x12);    // background unaffected
+    // Through the MMC3's banks: R0 = page 2 puts $0800-$0FFF of CHR at $0000.
+    m->cpu_write(0x8000, 0);
+    m->cpu_write(0x8001, 2);
+    m->vt_write(0x2010, 0x02);
+    CHECK(m->vt_pattern_read(0x0123, false, false, 0) == 0xA4);    // $0A43
+}
+
 }  // namespace
 
 int main() {
@@ -347,6 +411,7 @@ int main() {
     onebus();
     onebus_video_modes();
     onebus_console();
+    vt_slot();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
         return 1;

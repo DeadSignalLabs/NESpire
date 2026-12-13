@@ -48,19 +48,26 @@ public:
     virtual bool irq() const { return false; }
 
     // The VT02/VT03 chip's registers at $2010-$201F (mirrored every $20 up
-    // to $3FFF), which only OneBus boards have; the console sends that range
-    // here instead of to the PPU when has_vt_registers() is true.
-    virtual bool has_vt_registers() const { return false; }
-    virtual uint8_t vt_read(uint16_t /*addr*/, uint8_t open_bus) { return open_bus; }
-    virtual void vt_write(uint16_t /*addr*/, uint8_t /*v*/) {}
+    // to $3FFF); the console sends that range here instead of to the PPU
+    // when has_vt_registers() is true. OneBus boards hold them. So does any
+    // other board in a VT console's cartridge slot (an NES 2.0 image with a
+    // VT console type): the base class keeps them for it (vt_slot_).
+    virtual bool has_vt_registers() const { return vt_slot_; }
+    virtual uint8_t vt_read(uint16_t addr, uint8_t open_bus) {
+        const unsigned i = addr & 0xF;
+        return vt_slot_ && i <= 0xA ? slot_vt_[i] : open_bus;
+    }
+    virtual void vt_write(uint16_t addr, uint8_t v) {
+        const unsigned i = addr & 0xF;
+        if (vt_slot_ && i <= 0xA) slot_vt_[i] = v;
+    }
     // A VT PPU's pattern fetch ($0000-$1FFF), which the chip addresses by
     // its video modes: `sprite` says which unit fetches, `high` asks for
     // planes 2-3 of a 16-colour row, `ext` holds the extra address bits the
     // extended modes use (background: the attribute's palette; sprites: OAM
     // attribute bits 2-4). The PPU has already put `addr` on the bus.
-    virtual uint8_t vt_pattern_read(uint16_t addr, bool /*sprite*/, bool /*high*/, unsigned /*ext*/) {
-        return chr_read(addr);
-    }
+    // The base class gives what a cartridge slot sees (mapper.cpp).
+    virtual uint8_t vt_pattern_read(uint16_t addr, bool sprite, bool high, unsigned ext);
 
     // Board registers and RAM. Overrides call the base first.
     virtual void serialize(State& s);
@@ -75,6 +82,8 @@ protected:
     bool chr_is_ram_ = false;
     bool battery_ = false;
     Mirroring mirroring_;
+    bool vt_slot_ = false;      // a board other than OneBus in a VT console
+    uint8_t slot_vt_[11] = {};  // its $2010-$201A
 };
 
 // Returns null and sets `error` for boards that aren't supported.

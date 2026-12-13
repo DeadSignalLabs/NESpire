@@ -3,7 +3,8 @@
 namespace nespire {
 
 Mapper::Mapper(const Cartridge& cart)
-    : prg_(cart.prg), chr_(cart.chr), battery_(cart.battery), mirroring_(cart.mirroring) {
+    : prg_(cart.prg), chr_(cart.chr), battery_(cart.battery), mirroring_(cart.mirroring),
+      vt_slot_(cart.nes2 && is_vt(cart.console) && cart.mapper != 256) {
     if (chr_.empty()) {
         chr_is_ram_ = true;
         chr_.assign(cart.chr_ram_size ? cart.chr_ram_size : 8192, 0);
@@ -14,6 +15,21 @@ Mapper::Mapper(const Cartridge& cart)
 void Mapper::serialize(State& s) {
     s(prg_ram_)(mirroring_);
     if (chr_is_ram_) s(chr_);
+    if (vt_slot_) s(slot_vt_);
+}
+
+// A board in a VT console's cartridge slot. The slot has only PPU A0-A12,
+// so a 16-colour row's 32-byte tile takes tile number bits 0-6 and the
+// pattern table bit: tile n is at table + 32 n, planes 0-1 in its first
+// 16 bytes, planes 2-3 after, and tiles n and n + $80 are the same. That is
+// what a VT03 console showed from its slot (CarrierPAC,
+// docs/vt03-feasibility.md sections 17.3-17.4, background tiles; sprites
+// assumed alike). The board's own banking then applies, as for any fetch.
+// The extended modes ($2010 bits 3-4) are not known from the slot and are
+// left out.
+uint8_t Mapper::vt_pattern_read(uint16_t addr, bool sprite, bool high, unsigned /*ext*/) {
+    if (!vt_slot_ || !(slot_vt_[0] & (sprite ? 0x04 : 0x02))) return chr_read(addr);
+    return chr_read(uint16_t((addr & 0x1000) | (addr & 0x7F0) << 1 | (high ? 0x10 : 0) | (addr & 0xF)));
 }
 
 unsigned Mapper::nt_page(unsigned quadrant) const {
