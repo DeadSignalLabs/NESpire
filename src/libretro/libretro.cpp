@@ -11,10 +11,13 @@
 // output is the pack's scale times 256x240. Effect manifests (drop shadows,
 // src/hd/effect_manifest.h) are looked for in <system>/NESpire/<ROM
 // name>.toml, or at NESPIRE_MANIFEST.
+#include <array>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -57,6 +60,13 @@ uint32_t vt_xrgb_lut[4096];
 // 9-bit pixel value -> RGBA, for the GPU compose pass. Emphasis isn't
 // applied yet, as on the CPU paths.
 uint32_t gpu_lut[512];
+
+// Console model (core option): Nintendo's, or a NES-on-a-chip famiclone,
+// which swaps two pulse duty settings and draws with its own colours, from
+// <system>/NESpire/noac.pal (or NESPIRE_NOAC_PALETTE).
+nespire::ConsoleModel want_model = nespire::ConsoleModel::Nes;
+nespire::ConsoleModel applied_model = nespire::ConsoleModel::Nes;
+bool model_applied = false;
 
 // Video options (core options, see retro_set_environment).
 bool want_gpu = true;     // draw with the GPU compose pass when Vulkan allows
@@ -132,14 +142,18 @@ bool request_vulkan() {
     return environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw_render);
 }
 
-void build_luts() {
-    const auto& pal = nespire::ntsc_palette();
+// Fills the 64-colour tables (and the GPU's) from `pal`.
+void build_nes_luts(const std::array<nespire::Rgb, 64>& pal) {
     for (int i = 0; i < 64; ++i) {
         const nespire::Rgb c = pal[i];
         rgba_lut[i] = 0xFF000000u | uint32_t(c.b) << 16 | uint32_t(c.g) << 8 | c.r;
         xrgb_lut[i] = uint32_t(c.r) << 16 | uint32_t(c.g) << 8 | c.b;
     }
     for (int i = 0; i < 512; ++i) gpu_lut[i] = rgba_lut[i & 0x3F];
+}
+
+void build_luts() {
+    build_nes_luts(nespire::ntsc_palette());
     const auto& vt = nespire::vt03_palette();
     for (int i = 0; i < 4096; ++i) {
         const nespire::Rgb c = vt[i];
@@ -165,11 +179,17 @@ void read_options() {
         want_shadows = std::strcmp(var.value, "off") == 0           ? Shadows::Off
                        : std::strcmp(var.value, "all sprites") == 0 ? Shadows::AllSprites
                                                                     : Shadows::Manifest;
+    var = {"nespire_console", nullptr};
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+        want_model = std::strcmp(var.value, "NES-on-a-Chip") == 0 ? nespire::ConsoleModel::Noac
+                                                                  : nespire::ConsoleModel::Nes;
     var = {"nespire_gpu_check", nullptr};
     if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
         gpu_check = std::strcmp(var.value, "enabled") == 0;
     // For frontends without an options menu, and scripted tests:
     // NESPIRE_RENDERER=gpu|reference, NESPIRE_GPU_CHECK=0|1.
+    if (const char* env = std::getenv("NESPIRE_CONSOLE"))   // nes|noac
+        want_model = std::strcmp(env, "noac") == 0 ? nespire::ConsoleModel::Noac : nespire::ConsoleModel::Nes;
     if (const char* env = std::getenv("NESPIRE_GPU_CHECK")) gpu_check = env[0] == '1';
     if (const char* env = std::getenv("NESPIRE_RENDERER")) want_gpu = std::strcmp(env, "reference") != 0;
     if (const char* env = std::getenv("NESPIRE_HD")) want_hd = env[0] != '0';
@@ -280,6 +300,46 @@ std::string game_file(const char* rom_path, const char* sub, const char* suffix)
     return std::string(system) + "/" + sub + "/" + name + suffix;
 }
 
+// The NES-on-a-chip palette: NESPIRE_NOAC_PALETTE, or <system>/NESpire/noac.pal.
+bool load_noac_palette(std::array<nespire::Rgb, 64>& pal) {
+    std::string path;
+    if (const char* env = std::getenv("NESPIRE_NOAC_PALETTE")) {
+        path = env;
+    } else {
+        const char* system = nullptr;
+        if (!environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &system) || !system) return false;
+        path = std::string(system) + "/NESpire/noac.pal";
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        log(RETRO_LOG_WARN, "NES-on-a-Chip palette %s not found; using the NES colours", path.c_str());
+        return false;
+    }
+    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string error;
+    if (!nespire::parse_pal(bytes.data(), bytes.size(), pal, error)) {
+        log(RETRO_LOG_WARN, "NES-on-a-Chip palette %s not used: %s", path.c_str(), error.c_str());
+        return false;
+    }
+    log(RETRO_LOG_INFO, "NES-on-a-Chip palette from %s", path.c_str());
+    return true;
+}
+
+// Puts the chosen console model into effect: the APU's duty cycles and the
+// colours every output path draws with. Does nothing if it hasn't changed.
+void apply_model() {
+    if (model_applied && want_model == applied_model) return;
+    console.set_model(want_model);
+    std::array<nespire::Rgb, 64> pal = nespire::ntsc_palette();
+    if (want_model == nespire::ConsoleModel::Noac) load_noac_palette(pal);
+    build_nes_luts(pal);
+    presenter.set_lut(gpu_lut);
+    applied_model = want_model;
+    model_applied = true;
+    log(RETRO_LOG_INFO, "console: %s",
+        want_model == nespire::ConsoleModel::Noac ? "NES-on-a-Chip (25%/50% duty swapped)" : "NES");
+}
+
 // Finds and loads the game's effect manifest (or the all-sprites default).
 void load_effects(const char* rom_path) {
     effects_loaded = false;
@@ -370,6 +430,7 @@ RETRO_API void retro_set_environment(retro_environment_t cb) {
         {"nespire_hd_packs", "HD packs (applies when a game is loaded); enabled|disabled"},
         {"nespire_hd_scale", "HD pack scale limit (auto: 2x on ARM); auto|native|4|3|2|1"},
         {"nespire_shadows", "Drop shadows (applies when a game is loaded); manifest|all sprites|off"},
+        {"nespire_console", "Console (NES-on-a-Chip: famiclone duty cycles and palette); NES|NES-on-a-Chip"},
         {"nespire_gpu_check", "Check GPU frames against the reference PPU (debug, slower); disabled|enabled"},
         {nullptr, nullptr},
     };
@@ -442,6 +503,8 @@ RETRO_API bool retro_load_game(const retro_game_info* game) {
     use_vulkan = request_vulkan();
     if (!use_vulkan) log(RETRO_LOG_WARN, "no Vulkan context; using the software fallback");
     read_options();
+    model_applied = false;   // set the model and palette for this game
+    apply_model();
     check_reported = check_logged = 0;
     load_hd_pack(game->path);
     load_effects(game->path);
@@ -482,8 +545,10 @@ RETRO_API void retro_run(void) {
     console.set_buttons(0, read_pad(0));
     console.set_buttons(1, read_pad(1));
     bool options_changed = false;
-    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &options_changed) && options_changed)
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &options_changed) && options_changed) {
         read_options();
+        apply_model();
+    }
     choose_ppu_outputs();
     console.run_frame();
     present_frame();

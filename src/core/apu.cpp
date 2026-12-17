@@ -140,8 +140,10 @@ void Apu::Pulse::clock_sweep() {
     }
 }
 
-uint8_t Apu::Pulse::output() const {
-    if (!len.counter || !kDuty[duty][step] || muted()) return 0;
+uint8_t Apu::Pulse::output(bool swapped_duty) const {
+    // Duty 1 <-> 2 (bits 6 and 7 crossed); 0 and 3 read the same either way.
+    const uint8_t d = swapped_duty && (duty == 1 || duty == 2) ? uint8_t(duty ^ 3) : duty;
+    if (!len.counter || !kDuty[d][step] || muted()) return 0;
     return env.output();
 }
 
@@ -492,7 +494,7 @@ void Apu::clock() {
 // --- Mixer and resampler ------------------------------------------------------
 
 void Apu::mix() {
-    const uint32_t p = uint32_t(pulse_[0].output() + pulse_[1].output());
+    const uint32_t p = uint32_t(pulse_[0].output(swapped_duty_) + pulse_[1].output(swapped_duty_));
     const uint32_t tnd = uint32_t(3 * triangle_.output() + 2 * noise_.output() + dmc_.level);
     const uint32_t key = p << 8 | tnd;
     dirty_ = false;

@@ -102,4 +102,14 @@ const std::array<Rgb, 4096>& vt03_palette() {
     return table;
 }
 
+bool parse_pal(const uint8_t* data, size_t size, std::array<Rgb, 64>& out, std::string& error) {
+    if (size < 64 * 3 || size % 3 != 0) {
+        error = "a .pal file holds 64 or more RGB triples (192 bytes); this one is " +
+                std::to_string(size) + " bytes";
+        return false;
+    }
+    for (size_t i = 0; i < 64; ++i) out[i] = {data[3 * i], data[3 * i + 1], data[3 * i + 2]};
+    return true;
+}
+
 }  // namespace nespire

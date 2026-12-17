@@ -175,6 +175,14 @@ if(NESPIRE_BUILD_TESTS)
   endif()
   add_test(NAME cartridge_test COMMAND cartridge_test)
 
+  # NES-on-a-chip model: swapped duty cycles, .pal files (needs no data).
+  add_executable(noac_test tests/noac_test.cpp)
+  target_link_libraries(noac_test PRIVATE nespire_core)
+  if(NOT MSVC)
+    target_compile_options(noac_test PRIVATE -Wall -Wextra)
+  endif()
+  add_test(NAME noac_test COMMAND noac_test)
+
   # Draws ROMs with the frame log (on the CPU and with the GPU compose pass)
   # and compares every frame with the reference PPU. Loads libvulkan at run
   # time; with no Vulkan device it checks the CPU compose only.

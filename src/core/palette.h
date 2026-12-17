@@ -4,7 +4,9 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace nespire {
 
@@ -19,5 +21,11 @@ const std::array<Rgb, 64>& ntsc_palette();
 // 0-3 phase, 4-7 luma, 8-11 chroma, decoded as NewRisingSun's formula in
 // MAME (ppu2c0x_vt.cpp) does, wrap-around of out-of-range colours included.
 const std::array<Rgb, 4096>& vt03_palette();
+
+// A .pal file: 64 RGB triples (192 bytes). Longer files (512 colours,
+// with emphasis) are accepted and only their first 64 colours used, as
+// emphasis isn't applied yet. Returns false, with `error` set, if `size`
+// is under 192 bytes or not a whole number of colours.
+bool parse_pal(const uint8_t* data, size_t size, std::array<Rgb, 64>& out, std::string& error);
 
 }  // namespace nespire

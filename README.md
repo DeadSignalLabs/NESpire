@@ -17,6 +17,15 @@ difference). For frontends without an options menu the environment
 variables `NESPIRE_RENDERER=gpu|reference` and `NESPIRE_GPU_CHECK=0|1` do
 the same.
 
+Core option **Console** (or `NESPIRE_CONSOLE=nes|noac`) can play a game
+as a cheap NES-on-a-chip famiclone would. On a NOAC the pulse channels'
+25% and 50% duty settings are swapped, and the colours come from
+`<system folder>/NESpire/noac.pal` (any 192-byte `.pal`, or point
+`NESPIRE_NOAC_PALETTE` at one). Without that file the NES colours stay.
+The switch takes effect at once, mid-game too, and isn't saved in save
+states. VT02/VT03 games don't need it: their cartridge header picks the
+VT hardware.
+
 HD packs: put a Mesen-format pack (`hires.txt` and its PNG images) in
 `<frontend system folder>/HdPacks/<ROM file name without .nes>/`, or point
 `NESPIRE_HD_PACK` at its folder. In Arcadia 20XX the system folder is

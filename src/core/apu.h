@@ -53,6 +53,13 @@ public:
     // on exactly as it would have.
     void serialize(State& s);
 
+    // NES-on-a-chip famiclones (UA6527 and many NOAC revisions) swap the
+    // pulse channels' 25% and 50% duty settings, as if bits 6 and 7 of
+    // $4000/$4004 were crossed. A setting, not console state: it is kept
+    // across power() and left out of save states.
+    void set_swapped_duty(bool on) { swapped_duty_ = on; }
+    bool swapped_duty() const { return swapped_duty_; }
+
 private:
     struct Length {
         uint8_t counter = 0;
@@ -98,7 +105,7 @@ private:
         bool muted() const { return period < 8 || target() > 0x7FF; }
         bool clock_timer();   // true if the output may have changed
         void clock_sweep();
-        uint8_t output() const;
+        uint8_t output(bool swapped_duty) const;
     };
     struct Triangle {
         uint16_t period = 0;
@@ -162,6 +169,7 @@ private:
 
     uint64_t cycle_ = 0;        // CPU cycles since power; odd ones are APU cycles
     bool mode5_ = false;        // $4017 bit 7: 5-step sequence
+    bool swapped_duty_ = false;  // set_swapped_duty()
     bool irq_inhibit_ = false;  // $4017 bit 6
     bool frame_irq_ = false;
     uint32_t frame_cycle_ = 0;  // CPU cycles into the frame counter sequence

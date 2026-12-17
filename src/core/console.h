@@ -29,8 +29,21 @@ enum Button : uint8_t {
     kButtonRight = 0x80,
 };
 
+// Which hardware runs the cartridge: Nintendo's, or a NES-on-a-chip
+// famiclone (NOAC). On a NOAC the pulse channels' 25% and 50% duty
+// settings are swapped; its colours are the frontend's palette choice.
+// VT02/VT03 behaviour comes from the cartridge's console type instead.
+enum class ConsoleModel : uint8_t { Nes, Noac };
+
 class Console {
 public:
+    // Takes effect at once, also mid-game; a setting, not saved in states.
+    void set_model(ConsoleModel m) {
+        model_ = m;
+        apu_.set_swapped_duty(m == ConsoleModel::Noac);
+    }
+    ConsoleModel model() const { return model_; }
+
     // Fails (with `error` set) if the board isn't supported.
     bool load(const Cartridge& cart, std::string& error);
     void power();
@@ -76,6 +89,7 @@ private:
     Cpu cpu_;
     Ppu ppu_;
     Apu apu_;
+    ConsoleModel model_ = ConsoleModel::Nes;
     std::unique_ptr<Mapper> mapper_;
     std::array<uint8_t, 2048> ram_{};
     uint8_t open_bus_ = 0;
