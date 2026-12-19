@@ -85,6 +85,9 @@ constexpr int kAutoHdScale = 0;
 #endif
 int hd_max_scale = kAutoHdScale;
 bool hd_loaded = false;
+// With a pack loaded, L shows the original art and R the pack's (player 1).
+// The output stays at the pack's scale either way.
+bool show_hd = true;
 nespire::HdPack hd_pack;
 nespire::HdMatcher hd_matcher;
 nespire::HdFrame hd_frame;
@@ -217,9 +220,9 @@ void present_frame() {
     if (vulkan && ppu.frame_log_on() && frame_log.complete) {
         const uint32_t* expected = nullptr;
         if (hd_loaded || effects_loaded) {
-            hd_matcher.build(hd_loaded ? &hd_pack : nullptr, effects_loaded ? &effects : nullptr, frame_log,
+            hd_matcher.build(hd_loaded && show_hd ? &hd_pack : nullptr, effects_loaded ? &effects : nullptr, frame_log,
                              console.mapper()->chr(), frame_count, hd_peek, hd_frame);
-            if (hd_loaded && (frame_count - hd_logged >= 600 || hd_logged == 0)) {
+            if (hd_loaded && show_hd && (frame_count - hd_logged >= 600 || hd_logged == 0)) {
                 log(RETRO_LOG_DEBUG, "HD pack: %d of %d tiles drawn with HD art this frame",
                     hd_matcher.matched(), hd_matcher.looked_up());
                 hd_logged = frame_count;
@@ -397,6 +400,23 @@ void load_hd_pack(const char* rom_path) {
     hd_loaded = true;
 }
 
+// Turbo (X for A, Y for B) presses for kTurboOn frames of every kTurboPeriod.
+// The phase comes from the PPU's frame count, which save states keep, so
+// rewind and netplay replay it the same way.
+constexpr uint64_t kTurboPeriod = 4;   // 15 presses a second
+constexpr uint64_t kTurboOn = 2;
+
+// Player 1's L and R choose the original art or the HD pack's.
+void read_hd_toggle() {
+    if (!hd_loaded) return;
+    bool want = show_hd;
+    if (input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L)) want = false;
+    if (input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R)) want = true;
+    if (want == show_hd) return;
+    show_hd = want;
+    log(RETRO_LOG_INFO, "showing %s", show_hd ? "the HD pack" : "the original art");
+}
+
 uint8_t read_pad(unsigned port) {
     static const struct { unsigned id; uint8_t bit; } map[] = {
         {RETRO_DEVICE_ID_JOYPAD_A, nespire::kButtonA},
@@ -411,6 +431,10 @@ uint8_t read_pad(unsigned port) {
     uint8_t buttons = 0;
     for (const auto& m : map)
         if (input_state_cb(port, RETRO_DEVICE_JOYPAD, 0, m.id)) buttons |= m.bit;
+    if (console.ppu().frame() % kTurboPeriod < kTurboOn) {
+        if (input_state_cb(port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X)) buttons |= nespire::kButtonA;
+        if (input_state_cb(port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y)) buttons |= nespire::kButtonB;
+    }
     // A real pad can't press opposite directions; some games crash if it does.
     if ((buttons & 0x30) == 0x30) buttons &= ~0x30;
     if ((buttons & 0xC0) == 0xC0) buttons &= ~0xC0;
@@ -507,6 +531,7 @@ RETRO_API bool retro_load_game(const retro_game_info* game) {
     apply_model();
     check_reported = check_logged = 0;
     load_hd_pack(game->path);
+    show_hd = true;
     load_effects(game->path);
     hd_peek = [](uint32_t addr) -> uint8_t {
         if (!(addr & 0x80000000u)) return console.peek(uint16_t(addr));
@@ -544,6 +569,7 @@ RETRO_API void retro_run(void) {
     ++frame_count;
     console.set_buttons(0, read_pad(0));
     console.set_buttons(1, read_pad(1));
+    read_hd_toggle();
     bool options_changed = false;
     if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &options_changed) && options_changed) {
         read_options();

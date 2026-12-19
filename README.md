@@ -37,7 +37,10 @@ Mesen. The output becomes the pack's scale times 256x240, at most 2x on
 ARM unless the core option **HD pack scale limit** (or
 `NESPIRE_HD_MAX_SCALE`, 0 = the pack's own) says otherwise. Core option
 **HD packs** (or `NESPIRE_HD=0`) turns them off. These apply when a game is
-loaded, and need the Vulkan renderer.
+loaded, and need the Vulkan renderer. While playing, player 1's L button
+shows the original art and R the pack's again.
+
+Turbo: X presses A and Y presses B 15 times a second, on both pads.
 
 Drop shadows: a game's effect manifest, `<system folder>/NESpire/<ROM
 name>.toml` (or `NESPIRE_MANIFEST`), says which tiles cast them; see
