@@ -105,6 +105,7 @@ private:
     void serialize(State& s);
     uint32_t state_tag_ = 0;   // identifies the board a state belongs to
     bool vt_ = false;          // VT02/VT03 register map at $2000-$3FFF
+    bool board_audio_ = false; // mapper_->has_audio()
 
     // DMA unit (OAM and DMC). It can only halt the CPU on a read cycle.
     bool dma_halt_ = false;     // a halt cycle is still needed

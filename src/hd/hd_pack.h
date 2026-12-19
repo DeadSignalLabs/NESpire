@@ -29,10 +29,16 @@
 // Conditions: tileAtPosition, spriteAtPosition (absolute screen pixel),
 // tileNearby, spriteNearby (relative to the pixel being drawn; sprites flip
 // the offset with the sprite), memoryCheck, memoryCheckConstant,
-// frameRange, and the built-ins hmirror, vmirror, bgpriority. `!name`
-// negates; `&` joins. Background tiles are checked at their first pixel on
-// the line (Mesen caches them per 8 pixels the same way), sprites at their
-// left edge.
+// frameRange, positionCheckX/Y (the pixel's screen position) and
+// originPositionCheckX/Y (the screen position of the tile's top-left
+// corner, which can be negative and then compares as a large unsigned
+// number, as in Mesen), both from version 108 with a decimal operand. Built
+// in, used without a <condition> line: hmirror, vmirror, bgpriority (sprite
+// attributes; false for background tiles) and, from version 107,
+// sppalette0-3 (the sprite's palette). `!name` negates; `&` joins. Background
+// tiles are checked at their first pixel on the line (Mesen caches them per
+// 8 pixels the same way), sprites at their left edge, so positionCheckX sees
+// one x per tile per line where Mesen sees every pixel.
 //
 // <background> lines draw a whole image behind or between the layers
 // (priority 0-39: 0-9 behind everything, 10-19 behind the background tiles,
@@ -113,7 +119,8 @@ private:
 
     enum class Cond : uint8_t {
         TileAtPosition, SpriteAtPosition, TileNearby, SpriteNearby, MemoryCheck,
-        MemoryCheckConstant, FrameRange, HMirror, VMirror, BgPriority,
+        MemoryCheckConstant, FrameRange, HMirror, VMirror, BgPriority, PositionCheckX, PositionCheckY,
+        OriginPositionCheckX, OriginPositionCheckY, SpritePalette,
     };
     struct Condition {
         std::string name;
@@ -121,8 +128,9 @@ private:
         int x = 0, y = 0;
         uint64_t key = 0;
         uint32_t palette = 0;
-        uint32_t a = 0, b = 0;   // memory: addresses (bit 31 = PPU) or constant; frameRange: operands
-        uint8_t op = 0;          // == != > < <= >=
+        uint32_t a = 0, b = 0;   // memory: addresses (bit 31 = PPU) or constant; frameRange: operands;
+                                 // position checks: operand in a; sppalette: palette in a
+        uint8_t op = 0;          // == != > < <= >= (memory and position checks)
         uint8_t mask = 0xFF;
     };
     struct Use {
@@ -170,7 +178,7 @@ struct HdFrame {
     // Words per line: one per background tile, then one per sprite, in the
     // frame log's order: bits 0-30 entry + 1 (0 = no art), bit 31 = casts a
     // drop shadow.
-    static constexpr int kLineRefs = FrameLog::kTiles + FrameLog::kSprites;   // 41
+    static constexpr int kLineRefs = FrameLog::kTiles + FrameLog::kSprites;   // 97
     static constexpr uint32_t kCaster = 0x80000000u;
     static constexpr uint32_t kNone = 0xFFFFFFFFu;
 
@@ -220,15 +228,20 @@ private:
         uint64_t frame;
         const Peek* peek;
     };
+    // The tile being matched: the pixel it is checked at, the screen
+    // position of its top-left corner, and for sprites the attributes.
+    struct Where {
+        int x = 0, y = 0;
+        int ox = 0, oy = 0;
+        int attr = 0;
+        bool sprite = false;
+    };
 
-    bool holds(const HdPack& pack, const HdPack::Use& use, int x, int y, int attr, bool sprite,
-               const Context& ctx);
-    bool all_hold(const HdPack& pack, uint32_t at, uint32_t n, int x, int y, int attr, bool sprite,
-                  const Context& ctx);
+    bool holds(const HdPack& pack, const HdPack::Use& use, const Where& w, const Context& ctx);
+    bool all_hold(const HdPack& pack, uint32_t at, uint32_t n, const Where& w, const Context& ctx);
     bool bg_at(int index, uint64_t key, uint32_t palette) const;
     bool sprite_at(int index, uint64_t key, uint32_t palette) const;
-    uint32_t find(const HdPack& pack, uint64_t key, uint32_t palette, int x, int y, int attr, bool sprite,
-                  const Context& ctx);
+    uint32_t find(const HdPack& pack, uint64_t key, uint32_t palette, const Where& w, const Context& ctx);
 
     struct Slot {
         uint64_t key = 0;

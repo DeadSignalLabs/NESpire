@@ -1,5 +1,9 @@
 #include "core/mapper.h"
 
+#include <cstdint>
+
+#include "core/apu.h"
+
 namespace nespire {
 
 Mapper::Mapper(const Cartridge& cart)
@@ -161,6 +165,121 @@ private:
     const bool bus_conflicts_;
     unsigned banks_ = 1;
     uint8_t reg_ = 0;
+};
+
+// Mapper 9: MMC2 (PxROM, Punch-Out!!) and mapper 10: MMC4 (FxROM). Follows
+// the NESdev wiki's "MMC2" and "MMC4" pages. Registers, one per 4 KB of
+// $A000-$FFFF:
+//
+//   $A000 PRG bank: MMC2 8 KB at $8000, the last three fixed at $A000-
+//         $FFFF; MMC4 16 KB at $8000, the last fixed at $C000 (bits 0-3)
+//   $B000 CHR $0000 4 KB bank while latch 0 is $FD; $C000 while it is $FE
+//   $D000 CHR $1000 4 KB bank while latch 1 is $FD; $E000 while it is $FE
+//   $F000 mirroring: bit 0 clear vertical, set horizontal
+//
+// The latches follow the PPU's reads: $0FD8 sets latch 0 to $FD, $0FE8 to
+// $FE, $1FD8-$1FDF latch 1 to $FD, $1FE8-$1FEF to $FE (MMC4: latch 0 takes
+// the ranges $0FD8-$0FDF and $0FE8-$0FEF too). The byte read at the
+// trigger address still comes from the old bank; the switch shows from the
+// next access on, so it is applied in ppu_address(), ahead of that access.
+// That also keeps chr_physical() on the old bank while the PPU logs the
+// tile it has just fetched, which is the bank the tile was drawn from.
+//
+// MMC4 boards have 8 KB of PRG RAM at $6000 (battery-backed in Fire Emblem
+// and Famicom Wars). PxROM boards have none, so MMC2 gets RAM only when an
+// NES 2.0 header asks for it, not from iNES 1.0's default 8 KB.
+class Mmc2 final : public Mapper {
+public:
+    Mmc2(const Cartridge& cart, bool mmc4) : Mapper(cart), mmc4_(mmc4) {
+        if (mmc4_ && prg_ram_.empty()) prg_ram_.assign(8192, 0);
+        if (!mmc4_ && !cart.nes2) prg_ram_.clear();
+        prg_banks_ = unsigned(prg_.size() / prg_bank_size());
+        if (!prg_banks_) prg_banks_ = 1;
+        chr_banks_ = unsigned(chr_.size() / 0x1000);
+        if (!chr_banks_) chr_banks_ = 1;
+    }
+
+    uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
+        if (addr >= 0x8000) return prg_[prg_physical(addr)];
+        if (addr >= 0x6000 && !prg_ram_.empty()) return prg_ram_[(addr - 0x6000) % prg_ram_.size()];
+        return open_bus;
+    }
+
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x6000) return;
+        if (addr < 0x8000) {
+            if (!prg_ram_.empty()) prg_ram_[(addr - 0x6000) % prg_ram_.size()] = v;
+            return;
+        }
+        switch (addr & 0xF000) {
+        case 0xA000: prg_reg_ = v & 0x0F; break;
+        case 0xB000: chr_regs_[0] = v & 0x1F; break;
+        case 0xC000: chr_regs_[1] = v & 0x1F; break;
+        case 0xD000: chr_regs_[2] = v & 0x1F; break;
+        case 0xE000: chr_regs_[3] = v & 0x1F; break;
+        case 0xF000: mirroring_ = (v & 1) ? Mirroring::Horizontal : Mirroring::Vertical; break;
+        default: break;   // $8000-$9FFF: nothing
+        }
+    }
+
+    uint8_t chr_read(uint16_t addr) override {
+        const uint8_t v = chr_[chr_physical(addr)];
+        watch_latches(addr & 0x1FFF);
+        return v;
+    }
+    void chr_write(uint16_t addr, uint8_t v) override {
+        if (chr_is_ram_) chr_[chr_physical(addr)] = v;
+    }
+    uint32_t chr_physical(uint16_t addr) const override {
+        addr &= 0x1FFF;
+        const unsigned half = addr >> 12;
+        const unsigned bank = chr_regs_[half * 2 + (latch_fe_[half] ? 1 : 0)];
+        return uint32_t((bank % chr_banks_) * 0x1000 + (addr & 0x0FFF));
+    }
+
+    void ppu_address(uint16_t /*addr*/, uint64_t /*dot*/) override {
+        if (pending_ < 0) return;
+        latch_fe_[pending_ >> 1] = pending_ & 1;
+        pending_ = -1;
+    }
+
+    void serialize(State& s) override {
+        Mapper::serialize(s);
+        s(prg_reg_)(chr_regs_)(latch_fe_)(pending_);
+    }
+
+private:
+    size_t prg_bank_size() const { return mmc4_ ? 0x4000 : 0x2000; }
+
+    uint32_t prg_physical(uint16_t addr) const {
+        const size_t size = prg_bank_size();
+        const unsigned slot = unsigned((addr - 0x8000) / size);
+        // MMC2: slots 1-3 are the last three 8 KB banks; MMC4: slot 1 the
+        // last 16 KB bank.
+        const unsigned bank = slot == 0 ? prg_reg_ % prg_banks_
+                                        : prg_banks_ - (mmc4_ ? 1 : 4 - slot);
+        return uint32_t((bank * size + (addr & (size - 1))) % prg_.size());
+    }
+
+    // Records a latch change for the read just made at `addr`, as
+    // pending_ = latch * 2 + (1 for $FE).
+    void watch_latches(uint16_t addr) {
+        const unsigned half = addr >> 12;
+        // MMC2's latch 0 needs the exact address; the others take the row.
+        const uint16_t match = (half == 0 && !mmc4_) ? addr : uint16_t(addr & 0x1FF8);
+        const uint16_t base = uint16_t(half << 12);
+        if (match == base + 0xFD8) pending_ = int8_t(half * 2);
+        else if (match == base + 0xFE8) pending_ = int8_t(half * 2 + 1);
+    }
+
+    const bool mmc4_;
+    unsigned prg_banks_ = 1, chr_banks_ = 1;
+    uint8_t prg_reg_ = 0;
+    uint8_t chr_regs_[4] = {};   // $B000, $C000, $D000, $E000
+    // Latches 0 and 1, true for $FE. The power-on state isn't documented;
+    // they start at $FE here.
+    bool latch_fe_[2] = {true, true};
+    int8_t pending_ = -1;        // latch change to apply at the next access
 };
 
 // Mapper 1: MMC1 (SxROM boards). Registers are loaded through a 5-bit
@@ -489,6 +608,549 @@ private:
     uint64_t a12_low_since_ = 0;
 };
 
+// Mapper 5: MMC5 (ExROM boards). Follows the NESdev wiki's "MMC5" page.
+//
+//   $5100 PRG mode: 0 one 32 KB bank ($5117), 1 two 16 KB ($5115, $5117),
+//         2 16 KB + 8 KB + 8 KB ($5115-$5117), 3 four 8 KB ($5114-$5117).
+//         $5113 is always RAM at $6000; bit 7 of $5114-$5116 picks ROM (set)
+//         or RAM; $5117 is always ROM. Bits a bank's size doesn't use are
+//         ignored, and CPU A13-A14 fill them.
+//   $5102/$5103 PRG RAM writes need $02 and $01 written to them.
+//   $5104 ExRAM mode: 0 nametable, 1 extended attributes, 2 CPU RAM,
+//         3 CPU ROM. In modes 0-1 the CPU can only write it while the PPU
+//         renders (in frame); writes outside are dropped here (the wiki: may
+//         be ignored or corrupt the byte), reads are open bus.
+//   $5105 nametables, two bits a quadrant: CIRAM 0, CIRAM 1, ExRAM, fill
+//         ($5106 tile, $5107 palette). ExRAM in modes 2-3 reads as 0.
+//   $5101 CHR mode (8/4/2/1 KB), $5120-$5127 set A, $5128-$512B set B,
+//         $5130 the bits above 8 of the next bank written. With 8x16
+//         sprites (snooped from $2000, and rendering on in $2001) sprites
+//         use set A and the background set B; with 8x8 sprites set A does
+//         everything. Outside rendering ($2007) the set last written is used.
+//   Extended attributes (mode 1): each background tile's ExRAM byte, at
+//         its nametable offset, gives a 4 KB CHR bank (bits 0-5, $5130 the
+//         two above) and the palette (bits 6-7).
+//   $5200-$5202 vertical split: tiles left (or right) of a threshold come
+//         from ExRAM as a nametable, with their own vertical scroll ($5201,
+//         stepping a line per scanline, 239 wraps to 0) and a 4 KB CHR
+//         bank ($5202), fine Y taken from the split scroll (CL boards).
+//   $5203/$5204 scanline IRQ, $5205/$5206 8x8 multiplier.
+//
+// Scanlines are found as the chip does: three reads of one nametable
+// address in a row (the dummy fetches at dots 337 and 339, then the first
+// fetch of the next line); the read after is the detection point. The
+// first in a frame sets the in-frame flag and zeroes the counter; later
+// ones count, and matching $5203 sets the IRQ pending (the wiki's prose
+// puts detection on the read after the third, its pseudocode on the
+// third; the prose's timing, PPU dot 4, is used). The flag drops when
+// the PPU makes no read for 3 CPU cycles, on a $2001 write turning
+// rendering off, and on a read of the NMI vector (which also zeroes the
+// counter and acknowledges the IRQ). Reads since the line's first fetch
+// tell background tiles (4 reads each, 32 of them) from sprites (8 x 4)
+// and the two tiles prefetched for the next line, which is how the split
+// knows its tile column and the 8x16 banking knows a sprite fetch.
+//
+// Sound (the NESdev wiki's "MMC5 audio"): two pulse channels at $5000-
+// $5007, as the APU's without the sweep ($5001/$5005 do nothing) and not
+// silenced by periods under 8, with envelope and length clocked together
+// every 7424 CPU cycles (about 241 Hz) instead of by a frame counter;
+// $5015 enables them and reads which are still sounding. And an 8-bit PCM
+// DAC: $5010 bit 0 picks write mode ($5011 sets it) or read mode (CPU
+// reads of $8000-$BFFF set it); a $00 sets the PCM IRQ flag instead,
+// which bit 7 of $5010 lets out and reading $5010 clears. The wiki gives
+// the levels as equal to the APU's channels with the same input, and the
+// polarity inverted; how they mix isn't stated, so the pulses go through
+// the APU's pulse curve and the PCM scales linearly from where DMC level
+// 127 sits on the APU's curve (255 is twice that).
+//
+// Not here: the MMC5A extras ($5207-$520A timer, CL3/SL3).
+//
+// Choices where the wiki says nothing: $5113-$5116 start at $FF (the last
+// ROM bank) and the CHR mode at 0; the split's two prefetched tiles use
+// the next line's split scroll. The first line's first three tiles are
+// fetched before the flag is set, so no split applies there.
+class Mmc5 final : public Mapper {
+public:
+    explicit Mmc5(const Cartridge& cart) : Mapper(cart) {
+        // 64 KB covers every board's RAM layout (the wiki's advice) when
+        // the header can't say how much there is.
+        if (!cart.nes2) prg_ram_.assign(64 * 1024, 0);
+    }
+
+    uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
+        if (addr >= 0x6000) {
+            if (addr == 0xFFFA || addr == 0xFFFB) {   // the NMI vector: vblank
+                leave_frame();
+                line_ = 0;
+                irq_pending_ = false;
+            }
+            const int64_t at = prg_offset(addr);
+            if (at == kOpen) return open_bus;
+            const uint8_t v = at < 0 ? prg_ram_[size_t(-at - 1)] : prg_[size_t(at)];
+            if (pcm_read_mode_ && addr >= 0x8000 && addr < 0xC000) pcm_input(v);
+            return v;
+        }
+        if (addr == 0x5204) {
+            const uint8_t r = uint8_t((irq_pending_ ? 0x80 : 0) | (in_frame_ ? 0x40 : 0));
+            irq_pending_ = false;
+            return r;
+        }
+        if (addr == 0x5010) {
+            // Bit 0 0: a letterless MMC5 (the MMC5A's extras aren't here).
+            const uint8_t r = (pcm_irq_ && pcm_irq_enabled_) ? 0x80 : 0x00;
+            pcm_irq_ = false;
+            return r;
+        }
+        return peek_registers(addr, open_bus);
+    }
+    uint8_t cpu_peek(uint16_t addr) override {
+        if (addr >= 0x6000) {
+            const int64_t at = prg_offset(addr);
+            if (at == kOpen) return 0;
+            return at < 0 ? prg_ram_[size_t(-at - 1)] : prg_[size_t(at)];
+        }
+        if (addr == 0x5204) return uint8_t((irq_pending_ ? 0x80 : 0) | (in_frame_ ? 0x40 : 0));
+        if (addr == 0x5010) return (pcm_irq_ && pcm_irq_enabled_) ? 0x80 : 0x00;
+        return peek_registers(addr, 0);
+    }
+
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr >= 0x6000) {
+            const int64_t at = prg_offset(addr);
+            if (at < 0 && at != kOpen && ram_protect_[0] == 2 && ram_protect_[1] == 1)
+                prg_ram_[size_t(-at - 1)] = v;
+            return;
+        }
+        if (addr >= 0x5C00) {
+            if (exram_mode_ == 2 || (exram_mode_ < 2 && in_frame_)) exram_[addr & 0x3FF] = v;
+            return;
+        }
+        if (addr >= 0x5120 && addr <= 0x512B) {
+            chr_regs_[addr - 0x5120] = uint16_t(v | (chr_high_ & 3) << 8);
+            last_set_b_ = addr >= 0x5128;
+            return;
+        }
+        if (addr >= 0x5113 && addr <= 0x5117) {
+            prg_regs_[addr - 0x5113] = v;
+            return;
+        }
+        if (addr >= 0x5000 && addr <= 0x5007) {
+            pulse_[(addr >> 2) & 1].write(addr & 3, v);
+            return;
+        }
+        switch (addr) {
+        case 0x5010:
+            pcm_irq_enabled_ = v & 0x80;
+            pcm_read_mode_ = v & 0x01;
+            break;
+        case 0x5011:
+            if (!pcm_read_mode_) pcm_input(v);
+            break;
+        case 0x5015:
+            for (int i = 0; i < 2; ++i) {
+                pulse_[i].enabled = (v >> i) & 1;
+                if (!pulse_[i].enabled) pulse_[i].length = 0;
+            }
+            break;
+        case 0x5100: prg_mode_ = v & 3; break;
+        case 0x5101: chr_mode_ = v & 3; break;
+        case 0x5102: ram_protect_[0] = v & 3; break;
+        case 0x5103: ram_protect_[1] = v & 3; break;
+        case 0x5104: exram_mode_ = v & 3; break;
+        case 0x5105: nt_map_ = v; break;
+        case 0x5106: fill_tile_ = v; break;
+        case 0x5107: fill_attr_ = v & 3; break;
+        case 0x5130: chr_high_ = v & 3; break;
+        case 0x5200: split_ = v; break;
+        case 0x5201: split_scroll_ = v; break;
+        case 0x5202: split_bank_ = v; break;
+        case 0x5203: irq_line_ = v; break;
+        case 0x5204: irq_enabled_ = v & 0x80; break;
+        case 0x5205: mul_[0] = v; break;
+        case 0x5206: mul_[1] = v; break;
+        default: break;
+        }
+    }
+
+    void ppu_register_write(uint16_t addr, uint8_t v) override {
+        if (addr == 0x2000) {
+            tall_sprites_ = v & 0x20;
+        } else if (addr == 0x2001) {
+            substitute_ = v & 0x18;
+            if (!substitute_) leave_frame();
+        }
+    }
+
+    void cpu_cycle() override {
+        if (idle_ && --idle_ == 0) leave_frame();
+        // Pulse timers count every other CPU cycle, as the APU's.
+        audio_odd_ = !audio_odd_;
+        if (audio_odd_) {
+            for (AudioPulse& p : pulse_) {
+                if (p.timer) {
+                    --p.timer;
+                } else {
+                    p.timer = p.period;
+                    p.step = uint8_t((p.step - 1) & 7);
+                }
+            }
+        }
+        if (++frame_divider_ == kFrameDivider) {
+            frame_divider_ = 0;
+            for (AudioPulse& p : pulse_) p.clock_frame();
+        }
+    }
+    bool irq() const override {
+        return (irq_enabled_ && irq_pending_) || (pcm_irq_enabled_ && pcm_irq_);
+    }
+
+    bool has_audio() const override { return true; }
+    float take_audio_delta() override {
+        const unsigned pulses = pulse_[0].output() + pulse_[1].output();
+        const float level = -(Apu::pulse_mix(pulses) + Apu::tnd_mix(127) * float(pcm_) / 127.0f);
+        const float delta = level - audio_level_;
+        audio_level_ = level;
+        return delta;
+    }
+
+    // Nametables.
+    unsigned nt_page(unsigned quadrant) const override {
+        const unsigned m = (nt_map_ >> (quadrant * 2)) & 3;
+        return m < 2 ? m : kBoardNametable + (m - 2);
+    }
+    bool board_nametables() const override { return true; }
+
+    uint8_t nt_read(uint16_t addr, uint8_t ciram) override {
+        saw_read(addr);
+        const unsigned offset = addr & 0x3FF;
+        const bool attribute = offset >= 0x3C0;
+        if (!attribute) begin_tile(offset);
+        switch (tile_) {
+        case Tile::Split: {
+            const unsigned col = column_ & 31;
+            if (!attribute) return exram_[(tile_y_ >> 3) * 32 + col];
+            const uint8_t at = exram_[0x3C0 + (tile_y_ >> 5) * 8 + (col >> 2)];
+            return palette_byte((at >> (((tile_y_ >> 2) & 4) | (col & 2))) & 3);
+        }
+        case Tile::Extended:
+            if (attribute) return palette_byte(ext_ >> 6);
+            break;
+        default: break;
+        }
+        return nt_data(addr, ciram);
+    }
+    void nt_write(uint16_t addr, uint8_t v) override {
+        if (nt_page((addr >> 10) & 3) == kBoardNametable && exram_mode_ < 2) exram_[addr & 0x3FF] = v;
+    }
+    uint8_t nt_peek(uint16_t addr) const override { return nt_data(addr, 0); }
+
+    // Pattern tables.
+    uint8_t chr_read(uint16_t addr) override {
+        saw_read(addr);
+        return chr_[chr_physical(addr)];
+    }
+    void chr_write(uint16_t addr, uint8_t v) override {
+        if (chr_is_ram_) chr_[chr_physical(addr)] = v;
+    }
+    uint32_t chr_physical(uint16_t addr) const override {
+        addr &= 0x1FFF;
+        size_t at;
+        switch (tile_) {
+        case Tile::Split:
+            at = size_t(split_bank_) * 0x1000 + ((addr & 0xFF8) | (tile_y_ & 7));
+            break;
+        case Tile::Extended:
+            at = size_t((chr_high_ & 3) << 6 | (ext_ & 0x3F)) * 0x1000 + (addr & 0xFFF);
+            break;
+        case Tile::Sprite:
+            at = chr_bank_offset(addr, false);
+            break;
+        default:
+            // 8x16 sprites: the background takes set B while in frame, and
+            // the set last written outside. (Leaving rendering off drops
+            // the frame, so in frame implies $2001 has it on.)
+            at = chr_bank_offset(addr, tall_sprites_ && (in_frame_ || last_set_b_));
+            break;
+        }
+        return uint32_t(at % chr_.size());
+    }
+
+    void serialize(State& s) override {
+        Mapper::serialize(s);
+        s(exram_)(prg_mode_)(chr_mode_)(ram_protect_)(exram_mode_)(nt_map_)(fill_tile_)(fill_attr_)
+         (prg_regs_)(chr_regs_)(chr_high_)(last_set_b_)(split_)(split_scroll_)(split_bank_)
+         (irq_line_)(irq_enabled_)(irq_pending_)(mul_)(tall_sprites_)(substitute_);
+        s(in_frame_)(line_)(idle_)(last_addr_)(matches_)(detect_next_)(fetch_)(split_y_)(tile_)
+         (column_)(tile_y_)(ext_);
+        for (AudioPulse& p : pulse_)
+            s(p.duty)(p.step)(p.period)(p.timer)(p.loop)(p.constant)(p.volume)(p.start)(p.divider)
+             (p.decay)(p.length)(p.enabled);
+        s(audio_odd_)(frame_divider_)(pcm_)(pcm_read_mode_)(pcm_irq_enabled_)(pcm_irq_)(audio_level_);
+    }
+
+private:
+    static constexpr int64_t kOpen = INT64_MIN;
+    static constexpr uint16_t kFrameDivider = 7424;   // CPU cycles a 241 Hz tick
+
+    // A pulse channel: the APU's without sweep.
+    struct AudioPulse {
+        uint8_t duty = 0, step = 0;
+        uint16_t period = 0, timer = 0;
+        bool loop = false, constant = false;   // loop is also the length halt
+        uint8_t volume = 0;
+        bool start = false;
+        uint8_t divider = 0, decay = 0;
+        uint8_t length = 0;
+        bool enabled = false;
+
+        void write(unsigned reg, uint8_t v) {
+            // As the APU's length table; the MMC5's has bit 0 always 0,
+            // which the APU's values already have.
+            static constexpr uint8_t kLength[32] = {
+                10, 254, 20, 2,  40, 4,  80, 6,  160, 8,  60, 10, 14, 12, 26, 14,
+                12, 16,  24, 18, 48, 20, 96, 22, 192, 24, 72, 26, 16, 28, 32, 30,
+            };
+            switch (reg) {
+            case 0:
+                duty = uint8_t(v >> 6);
+                loop = v & 0x20;
+                constant = v & 0x10;
+                volume = v & 0x0F;
+                break;
+            case 2: period = uint16_t((period & 0x700) | v); break;
+            case 3:
+                period = uint16_t((period & 0xFF) | (v & 7) << 8);
+                if (enabled) length = kLength[v >> 3];
+                step = 0;
+                start = true;
+                break;
+            default: break;   // reg 1: no sweep unit
+            }
+        }
+        void clock_frame() {
+            if (start) {
+                start = false;
+                decay = 15;
+                divider = volume;
+            } else if (divider == 0) {
+                divider = volume;
+                if (decay) --decay;
+                else if (loop) decay = 15;
+            } else {
+                --divider;
+            }
+            if (length && !loop) --length;
+        }
+        uint8_t output() const {
+            static constexpr uint8_t kDuty[4][8] = {   // as the APU's
+                {0, 1, 0, 0, 0, 0, 0, 0},
+                {0, 1, 1, 0, 0, 0, 0, 0},
+                {0, 1, 1, 1, 1, 0, 0, 0},
+                {1, 0, 0, 1, 1, 1, 1, 1},
+            };
+            if (!length || !kDuty[duty][step]) return 0;
+            return constant ? volume : decay;
+        }
+    };
+    static constexpr uint16_t kNoAddress = 0xFFFF;   // above the PPU's 14 bits
+    enum class Tile : uint8_t { Normal, Sprite, Extended, Split };
+
+    static uint8_t palette_byte(unsigned p) { return uint8_t((p & 3) * 0x55); }
+    static uint8_t next_split_y(uint8_t y) { return y == 239 ? 0 : uint8_t(y + 1); }
+
+    // A byte for the PCM DAC; $00 raises the IRQ flag instead.
+    void pcm_input(uint8_t v) {
+        if (v == 0) {
+            pcm_irq_ = true;
+        } else {
+            pcm_ = v;
+            pcm_irq_ = false;
+        }
+    }
+
+    uint8_t peek_registers(uint16_t addr, uint8_t open_bus) const {
+        if (addr == 0x5015)
+            return uint8_t((pulse_[0].length ? 1 : 0) | (pulse_[1].length ? 2 : 0) | (open_bus & 0xFC));
+        if (addr >= 0x5C00) return exram_mode_ >= 2 ? exram_[addr & 0x3FF] : open_bus;
+        if (addr == 0x5205) return uint8_t(mul_[0] * mul_[1]);
+        if (addr == 0x5206) return uint8_t((mul_[0] * mul_[1]) >> 8);
+        return open_bus;
+    }
+
+    // Where CPU `addr` ($6000-$FFFF) lands: a PRG ROM offset (>= 0), a PRG
+    // RAM offset o as -(o + 1), or kOpen.
+    int64_t prg_offset(uint16_t addr) const {
+        unsigned reg;
+        unsigned size;   // in 8 KB units
+        bool rom;
+        if (addr < 0x8000) {
+            reg = prg_regs_[0], size = 1, rom = false;
+        } else {
+            switch (prg_mode_) {
+            case 0: reg = prg_regs_[4], size = 4; break;
+            case 1: reg = addr < 0xC000 ? prg_regs_[2] : prg_regs_[4], size = 2; break;
+            case 2:
+                if (addr < 0xC000) reg = prg_regs_[2], size = 2;
+                else reg = prg_regs_[addr < 0xE000 ? 3 : 4], size = 1;
+                break;
+            default: reg = prg_regs_[1 + ((addr - 0x8000) >> 13)], size = 1; break;
+            }
+            rom = addr >= 0xE000 || (prg_mode_ == 0) || (prg_mode_ == 1 && addr >= 0xC000) ||
+                  (reg & 0x80);
+        }
+        const unsigned bank = (reg & 0x7F & ~(size - 1)) | ((addr >> 13) & (size - 1));
+        if (rom) {
+            if (prg_.empty()) return kOpen;
+            return int64_t((size_t(bank) * 0x2000 + (addr & 0x1FFF)) % prg_.size());
+        }
+        const int64_t page = ram_page(bank & 7);
+        if (page < 0) return kOpen;
+        return -(page * 0x2000 + (addr & 0x1FFF)) - 1;
+    }
+
+    // The 8 KB page of prg_ram_ for RAM bank 0-7, or -1 for open bus. Bit
+    // 2 picks one of two chips, bits 0-1 the page in a 32 KB chip: 8 KB
+    // (EKROM) and 32 KB (EWROM) boards have only the first chip, 16 KB
+    // (ETROM) two 8 KB chips.
+    int64_t ram_page(unsigned bank) const {
+        switch (prg_ram_.size()) {
+        case 0: return -1;
+        case 0x2000: return (bank & 4) ? -1 : 0;
+        case 0x4000: return (bank >> 2) & 1;
+        case 0x8000: return (bank & 4) ? -1 : bank & 3;
+        default: return int64_t(bank % (prg_ram_.size() / 0x2000));
+        }
+    }
+
+    size_t chr_bank_offset(uint16_t addr, bool set_b) const {
+        const uint16_t* r = set_b ? chr_regs_ + 8 : chr_regs_;
+        // Set B covers 4 KB, mirrored in both halves.
+        switch (chr_mode_) {
+        case 0: return size_t(r[set_b ? 3 : 7]) * 0x2000 + addr;
+        case 1: return size_t(r[set_b ? 3 : (addr >> 12) * 4 + 3]) * 0x1000 + (addr & 0xFFF);
+        case 2: {
+            const unsigned i = addr >> 11;
+            return size_t(r[set_b ? (i & 1) * 2 + 1 : i * 2 + 1]) * 0x800 + (addr & 0x7FF);
+        }
+        default: {
+            const unsigned i = addr >> 10;
+            return size_t(r[set_b ? (i & 3) : i]) * 0x400 + (addr & 0x3FF);
+        }
+        }
+    }
+
+    // A nametable byte by $5105, without split or extended attributes.
+    uint8_t nt_data(uint16_t addr, uint8_t ciram) const {
+        const unsigned offset = addr & 0x3FF;
+        switch ((nt_map_ >> (((addr >> 10) & 3) * 2)) & 3) {
+        case 2: return exram_mode_ < 2 ? exram_[offset] : 0;
+        case 3: return offset < 0x3C0 ? fill_tile_ : palette_byte(fill_attr_);
+        default: return ciram;
+        }
+    }
+
+    // Every PPU read: scanline detection and the fetch count.
+    void saw_read(uint16_t addr) {
+        idle_ = 3;
+        if (fetch_ < 0xFFFF) ++fetch_;
+        if (detect_next_) {
+            detect_next_ = false;
+            if (!in_frame_) {
+                in_frame_ = true;
+                line_ = 0;
+                irq_pending_ = false;
+                split_y_ = split_scroll_;
+            } else {
+                ++line_;
+                if (line_ == irq_line_ && irq_line_ != 0) irq_pending_ = true;
+                split_y_ = next_split_y(split_y_);
+            }
+        }
+        if ((addr & 0x3000) == 0x2000 && addr == last_addr_) {
+            if (++matches_ == 2) {
+                detect_next_ = true;
+                fetch_ = 0;   // the line's first tile fetch
+            }
+        } else {
+            matches_ = 0;
+        }
+        last_addr_ = addr;
+    }
+
+    // A nametable (not attribute) fetch: what kind of tile follows.
+    void begin_tile(unsigned offset) {
+        tile_ = Tile::Normal;
+        if (!substitute_) return;
+        if (in_frame_) {
+            if (fetch_ >= 128 && fetch_ < 160) {
+                tile_ = Tile::Sprite;
+                return;
+            }
+            // Fetches 0-127 are this line's tiles 2-33; 160-167 the next
+            // line's tiles 0-1. Fetch 0 comes before the line's detection.
+            const bool next_line = fetch_ == 0 || (fetch_ >= 160 && fetch_ < 168);
+            if (fetch_ < 168) {
+                column_ = uint8_t(fetch_ < 128 ? (fetch_ >> 2) + 2 : (fetch_ - 160) >> 2);
+                const unsigned threshold = split_ & 0x1F;
+                const bool inside = (split_ & 0x40) ? column_ >= threshold : column_ < threshold;
+                if ((split_ & 0x80) && exram_mode_ < 2 && inside) {
+                    tile_ = Tile::Split;
+                    tile_y_ = next_line ? next_split_y(split_y_) : split_y_;
+                    return;
+                }
+            }
+        }
+        if (exram_mode_ == 1) {
+            tile_ = Tile::Extended;
+            ext_ = exram_[offset];
+        }
+    }
+
+    // Also forgets the last address read, so the next run of three
+    // matching reads starts afresh (the wiki's pseudocode): a frame can't
+    // begin on the pre-render line because v hasn't moved since line 239.
+    void leave_frame() {
+        in_frame_ = false;
+        last_addr_ = kNoAddress;
+        tile_ = Tile::Normal;
+    }
+
+    uint8_t exram_[1024] = {};
+    uint8_t prg_mode_ = 3, chr_mode_ = 0;
+    uint8_t ram_protect_[2] = {1, 2};
+    uint8_t exram_mode_ = 3;
+    uint8_t nt_map_ = 0, fill_tile_ = 0, fill_attr_ = 0;
+    uint8_t prg_regs_[5] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF};   // $5113-$5117
+    uint16_t chr_regs_[12] = {};                             // $5120-$512B
+    uint8_t chr_high_ = 0;
+    bool last_set_b_ = false;
+    uint8_t split_ = 0, split_scroll_ = 0, split_bank_ = 0;
+    uint8_t irq_line_ = 0;
+    bool irq_enabled_ = false, irq_pending_ = false;
+    uint8_t mul_[2] = {0xFF, 0xFF};
+    bool tall_sprites_ = false, substitute_ = false;   // snooped $2000 bit 5, $2001 bits 3-4
+
+    // PPU tracking.
+    bool in_frame_ = false;
+    uint8_t line_ = 0;
+    uint8_t idle_ = 0;             // CPU cycles left before in-frame drops
+    uint16_t last_addr_ = kNoAddress;
+    uint8_t matches_ = 0;
+    bool detect_next_ = false;
+    uint16_t fetch_ = 0xFFFF;      // reads since the line's first tile fetch
+    uint8_t split_y_ = 0;          // this line's split scroll
+    Tile tile_ = Tile::Normal;     // the tile being fetched
+    uint8_t column_ = 0, tile_y_ = 0, ext_ = 0;
+
+    // Sound.
+    AudioPulse pulse_[2];
+    bool audio_odd_ = false;
+    uint16_t frame_divider_ = 0;
+    uint8_t pcm_ = 0;   // power-on value is random on hardware
+    bool pcm_read_mode_ = false, pcm_irq_enabled_ = false, pcm_irq_ = false;
+    float audio_level_ = 0.0f;   // last level handed to the APU
+};
+
 uint32_t crc32(const std::vector<uint8_t>& data) {
     uint32_t crc = 0xFFFFFFFFu;
     for (uint8_t b : data) {
@@ -747,7 +1409,10 @@ std::unique_ptr<Mapper> create_mapper(const Cartridge& cart, std::string& error)
     case 2: return std::make_unique<Uxrom>(cart);
     case 3: return std::make_unique<Cnrom>(cart);
     case 4: return std::make_unique<Mmc3>(cart, is_mmc6(cart));
+    case 5: return std::make_unique<Mmc5>(cart);
     case 7: return std::make_unique<Axrom>(cart);
+    case 9: return std::make_unique<Mmc2>(cart, false);
+    case 10: return std::make_unique<Mmc2>(cart, true);
     case 256:
         if (!OneBus::supports(cart.submapper)) {
             error = "OneBus (mapper 256) submapper " + std::to_string(cart.submapper) +

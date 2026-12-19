@@ -36,6 +36,22 @@ public:
     // $2800, $2C00) uses: 0-1 are the console's CIRAM, 2-3 the extra RAM of
     // four-screen boards.
     virtual unsigned nt_page(unsigned quadrant) const;
+    // Boards with their own nametable memory (MMC5's ExRAM and fill mode)
+    // return board_nametables() true. The PPU then passes every nametable
+    // read ($2000-$3EFF) through nt_read(), with what CIRAM holds there
+    // (0 for a quadrant that isn't CIRAM), so the board can count reads
+    // and substitute data; a quadrant whose nt_page() is kBoardNametable
+    // or more is the board's, and writes there go to nt_write().
+    static constexpr unsigned kBoardNametable = 4;
+    virtual bool board_nametables() const { return false; }
+    virtual uint8_t nt_read(uint16_t /*addr*/, uint8_t ciram) { return ciram; }
+    virtual void nt_write(uint16_t /*addr*/, uint8_t /*v*/) {}
+    // Side-effect-free read of a board quadrant, for debuggers and HD packs.
+    virtual uint8_t nt_peek(uint16_t /*addr*/) const { return 0; }
+
+    // CPU writes to the PPU's registers ($2000-$3FFF, the address as
+    // written), for boards that snoop them (MMC5: $2000 and $2001).
+    virtual void ppu_register_write(uint16_t /*addr*/, uint8_t /*v*/) {}
 
     // Every PPU bus address (MMC3 watches A12; MMC2/MMC4 latch on tiles),
     // with the PPU's running dot count, for boards that time the bus.
@@ -46,6 +62,12 @@ public:
     // Once per CPU cycle, for boards with cycle-counting IRQs.
     virtual void cpu_cycle() {}
     virtual bool irq() const { return false; }
+
+    // Expansion audio. When has_audio() is true the console calls
+    // take_audio_delta() once per CPU cycle, after cpu_cycle(): the change
+    // in the board's output since the last call, in Apu mixer units.
+    virtual bool has_audio() const { return false; }
+    virtual float take_audio_delta() { return 0.0f; }
 
     // The VT02/VT03 chip's registers at $2010-$201F (mirrored every $20 up
     // to $3FFF); the console sends that range here instead of to the PPU

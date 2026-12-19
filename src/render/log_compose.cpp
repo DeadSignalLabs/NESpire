@@ -36,7 +36,7 @@ uint16_t compose_pixel(const FrameLog& log, int x, int y) {
         uint32_t sp = 0, sp_pal = 0;
         bool behind = false;
         if ((mask & 0x10) && (x >= 8 || (mask & 0x04))) {
-            const uint32_t sprites = (h0 >> 12) & 0xF;
+            const uint32_t sprites = uint32_t(FrameLog::sprite_count(line));
             for (uint32_t i = 0; i < sprites; ++i) {
                 const uint32_t s = line[FrameLog::kSpriteWords + i * 2];
                 const int off = x - int(s >> 24);

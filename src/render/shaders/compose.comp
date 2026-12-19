@@ -5,7 +5,8 @@
 //
 // Vulkan 1.1 / SPIR-V 1.3, nothing optional: storage buffer, rgba8 storage
 // image, push constants. Kept to integer work and one tile and up to eight
-// sprite reads per pixel, so it stays cheap on a Raspberry Pi 5 (v3dv).
+// sprite reads per pixel (more only with the sprite limit off), so it
+// stays cheap on a Raspberry Pi 5 (v3dv).
 #version 450
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -23,7 +24,7 @@ layout(push_constant) uniform Sections {
     uint fallback;
 } pc;
 
-const uint kLineWords = 86u;
+const uint kLineWords = 198u;
 const uint kTileWords = 4u;
 const uint kSpriteWords = 70u;
 const uint kPaletteWords = 8u;
@@ -68,7 +69,7 @@ void main() {
             uint sp = 0u, sp_pal = 0u;
             bool behind = false;
             if ((mask & 0x10u) != 0u && (x >= 8u || (mask & 0x04u) != 0u)) {
-                const uint sprites = (h0 >> 12) & 0xFu;
+                const uint sprites = (h3 >> 16) & 0x7Fu;
                 for (uint i = 0u; i < sprites; ++i) {
                     const uint s = w[line + kSpriteWords + i * 2u];
                     const int off = int(x) - int(s >> 24);

@@ -4,12 +4,12 @@ A NES emulator, built as a libretro core, whose PPU renders on the GPU
 through Vulkan, so that it can do HD tile packs and shader effects such as
 sprites casting drop shadows. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-Status: runs NROM (0), MMC1 (1), UxROM (2), CNROM (3), MMC3 (4) and AxROM (7) games, with sound from
+Status: runs NROM (0), MMC1 (1), UxROM (2), CNROM (3), MMC3 (4), MMC5 (5, with its expansion audio), AxROM (7), MMC2 (9) and MMC4 (10) games, with sound from
 the APU (all five channels, 44100 Hz). With a Vulkan frontend, frames are
 drawn on the GPU by a compute shader from a log the PPU records, matching
 the cycle-accurate reference PPU pixel for pixel; without one, the
 reference PPU draws them on the CPU. HD packs in Mesen's format load (tile
-replacement; conditions not yet), and shader effects come next.
+replacement, Mesen's conditions and background images), and shader effects come next.
 
 Core options: **Renderer** (GPU, or Reference (CPU)) and **Check GPU
 frames against the reference PPU** (debugging: draws both, logs any
@@ -19,12 +19,21 @@ the same.
 
 Core option **Console** (or `NESPIRE_CONSOLE=nes|noac`) can play a game
 as a cheap NES-on-a-chip famiclone would. On a NOAC the pulse channels'
-25% and 50% duty settings are swapped, and the colours come from
+25% and 50% duty settings are swapped, and the colors come from
 `<system folder>/NESpire/noac.pal` (any 192-byte `.pal`, or point
-`NESPIRE_NOAC_PALETTE` at one). Without that file the NES colours stay.
+`NESPIRE_NOAC_PALETTE` at one). Without that file the NES colors stay.
 The switch takes effect at once, mid-game too, and isn't saved in save
 states. VT02/VT03 games don't need it: their cartridge header picks the
 VT hardware.
+
+Core option **Sprite limit** (or `NESPIRE_SPRITE_LIMIT=0|1`), when
+disabled, draws every sprite on a line instead of the hardware's first 8,
+so games that flicker past the limit stop flickering. It changes only what
+is drawn: the sprite overflow flag, sprite 0 hit and the pattern fetches
+mappers see stay as on hardware, so games run the same and save states
+are unaffected. Games that rely on the limit to hide sprites (behind a
+wall of 8 blank sprites, for example) show them. It takes effect at once.
+Not available in VT02/VT03 16-colour or extended sprite modes.
 
 HD packs: put a Mesen-format pack (`hires.txt` and its PNG images) in
 `<frontend system folder>/HdPacks/<ROM file name without .nes>/`, or point

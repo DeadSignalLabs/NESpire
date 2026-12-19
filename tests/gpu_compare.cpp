@@ -80,7 +80,7 @@ uint8_t pad(uint32_t& seed) {
     return b;
 }
 
-bool run_rom(const std::string& path, long frames, Gpu* gpu, const char* dump, Result& r) {
+bool run_rom(const std::string& path, long frames, Gpu* gpu, const char* dump, bool sprite_limit, Result& r) {
     std::ifstream in(path, std::ios::binary);
     const std::vector<uint8_t> image((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     Cartridge cart;
@@ -90,6 +90,8 @@ bool run_rom(const std::string& path, long frames, Gpu* gpu, const char* dump, R
     if (!ref.load(cart, error) || !test.load(cart, error)) return false;
     test.ppu().set_draw_pixels(false);
     test.ppu().set_frame_log(true);
+    ref.ppu().set_sprite_limit(sprite_limit);
+    test.ppu().set_sprite_limit(sprite_limit);
 
     std::vector<uint16_t> cpu(kW * kH), got(kW * kH);
     uint32_t seed = 1;
@@ -145,6 +147,7 @@ int main(int argc, char** argv) {
     const char* device = nullptr;
     const char* dump = nullptr;
     bool use_gpu = true;
+    bool sprite_limit = true;
     std::vector<std::string> roms;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -152,6 +155,7 @@ int main(int argc, char** argv) {
         else if (a == "--device" && i + 1 < argc) device = argv[++i];
         else if (a == "--dump" && i + 1 < argc) dump = argv[++i];
         else if (a == "--no-gpu") use_gpu = false;
+        else if (a == "--no-sprite-limit") sprite_limit = false;
         else if (a == "--dir" && i + 1 < argc) {
             std::error_code ec;
             std::vector<std::string> found;
@@ -168,7 +172,7 @@ int main(int argc, char** argv) {
         }
     }
     if (roms.empty()) {
-        std::fprintf(stderr, "usage: %s [--frames N] [--device TEXT] [--no-gpu] [--dump DIR] "
+        std::fprintf(stderr, "usage: %s [--frames N] [--device TEXT] [--no-gpu] [--no-sprite-limit] [--dump DIR] "
                              "<rom.nes | --dir folder> ...\n", argv[0]);
         return 2;
     }
@@ -184,7 +188,7 @@ int main(int argc, char** argv) {
     int ran = 0, failed = 0, skipped = 0;
     for (const std::string& rom : roms) {
         Result r;
-        if (!run_rom(rom, frames, use_gpu ? &gpu : nullptr, dump, r)) {
+        if (!run_rom(rom, frames, use_gpu ? &gpu : nullptr, dump, sprite_limit, r)) {
             ++skipped;
             continue;
         }

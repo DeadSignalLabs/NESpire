@@ -9,7 +9,7 @@ internal resolution, and user-written shader effects such as sprites
 casting drop shadows on the background.
 
 Status: design draft, partly built. Sections marked **Open** are not
-decided yet. Built so far: CPU, bus, timing/reference PPU, NROM, MMC1, UxROM, CNROM, MMC3, AxROM
+decided yet. Built so far: CPU, bus, timing/reference PPU, NROM, MMC1, UxROM, CNROM, MMC3, MMC5, AxROM, MMC2, MMC4
 and OneBus (VT02/VT03, drawn by the reference PPU only),
 the frame log and the GPU compose pass (pass 1 below), which matches the
 reference PPU pixel for pixel. Passes 2-4 (rules, HD tiles, effects) and
@@ -147,16 +147,20 @@ pixels in parallel.
 buffer; `src/core/frame_log.h` has the exact layout, and
 `src/render/shaders/compose.comp` repeats its constants.
 
-- **Line record**, 86 words, one per visible line. A 4-word header: `$2001`,
+- **Line record**, 198 words, one per visible line. A 4-word header: `$2001`,
   fine X, `v`, the palette (an index into a list of 32-byte palettes, one
   added only when the palette changed since the last line), the line's
   event range, and how the line is drawn (below). Then the line's
   **background tiles as fetched**, not the scroll registers: 33 tiles in
   shifter order (2 prefetched on the line before, 31 from this line), each
   the two pattern bytes, the 2-bit palette, and the tile's physical CHR
-  address (its identity for the rule pass: `address >> 4`). Then the 8
-  sprites as fetched for the line: pattern bytes (already flipped), the
-  attribute byte, X, physical CHR address and OAM slot.
+  address (its identity for the rule pass: `address >> 4`). Then up to
+  64 sprite slots, with the count in the header: the 8 sprites as
+  fetched for the line and, with the sprite limit off, every other sprite
+  in range after them, in OAM order (their patterns read from CHR without
+  touching the bus, so mappers see only the hardware's 8 fetches). Each:
+  pattern bytes (already flipped), the attribute byte, X, physical CHR
+  address and OAM slot.
 - **Events**, one word each: dot (9 bits), kind (3 bits), value (16 bits);
   the line is implied by the line record's event range. Kinds: `$2001`
   writes, fine X writes (`$2005`), palette writes (folded address and
@@ -170,7 +174,9 @@ timing PPU makes these fetches anyway (mappers watch the PPU bus), so
 storing their results costs almost nothing, and it makes mid-line `$2006`
 and `$2005` scroll splits, CHR bank switches and VRAM written mid-frame
 exact without the GPU replaying `v`. It is about 85 KB per frame, about
-5 MB/s, less than uploading the finished RGBA frame (245 KB per frame).
+5 MB/s, less than uploading the finished RGBA frame (245 KB per frame):
+each line record goes up only as far as its sprite count, so the 64
+slots cost nothing on lines with 8 sprites or fewer.
 
 **What the log cannot describe, the CPU draws.** If rendering is switched
 on or off during a line's prefetch (dots 321-337 of the line before) or
@@ -240,7 +246,15 @@ struct Mapper {
 ```
 
 First set, roughly 85–90% of the licensed library: NROM (0), MMC1 (1),
-UxROM (2), CNROM (3), MMC3 (4), AxROM (7). Headers: iNES and NES 2.0.
+UxROM (2), CNROM (3), MMC3 (4), AxROM (7); then MMC2 (9), MMC4 (10)
+and MMC5 (5). MMC5 puts its own memory on the nametable bus (ExRAM, fill
+mode) and substitutes fetched data (extended attributes, the vertical
+split), so the PPU routes nametable reads through boards that ask for it;
+since tiles are logged as fetched, the frame log needs nothing more.
+Boards with expansion audio (MMC5's) keep their own channel state and
+hand the APU each change of their output level once per CPU cycle; the
+APU adds it to its band-limited mix, and its save state doesn't change.
+Headers: iNES and NES 2.0.
 Sources: the NESdev wiki first; ares (ISC) and TetaNES (MIT/Apache-2.0)
 as permissively licensed code to read.
 
@@ -388,8 +402,13 @@ them per 8 pixels the same way), sprites at their left edge. Conditions
 see what each line drew: tileAtPosition, spriteAtPosition, tileNearby,
 spriteNearby (offset flipped with the sprite), memoryCheck and
 memoryCheckConstant (CPU memory, or PPU memory from the frame's
-snapshots), frameRange, hmirror, vmirror, bgpriority; `!` negates, `&`
-joins. `<background>` lines are picked each frame as Mesen does: for
+snapshots), frameRange, positionCheckX/Y and originPositionCheckX/Y
+(version 108: the pixel's screen position, or the tile's top-left corner;
+positionCheckX sees the one x each tile is checked at, where Mesen sees
+every pixel), and the built-ins hmirror, vmirror, bgpriority and
+sppalette0-3 (version 107), which need no `<condition>` line; `!` negates,
+`&` joins. Conditions are tested on hand-made frame logs by
+`hd_conditions_test`. `<background>` lines are picked each frame as Mesen does: for
 each priority 0-39 the first in file order whose conditions hold, so up
 to ten per layer, drawn in priority order. Greyscale and emphasis tint
 HD art and background images with Mesen's formula (RGB average; ×1.1 on
@@ -537,8 +556,8 @@ third_party/     vendored code, each with its licence
 - Rule files: effect manifests are our own TOML; HD packs are Mesen's
   `hires.txt`, read directly with its conditions and backgrounds. Not yet:
   sound tags, `<options>`, `<patch>`, `<supportedRom>`, `<overscan>`,
-  Mesen2's background blend modes (add, subtract) and its later tags and
-  conditions.
+  Mesen2's background blend modes (add, subtract) and its later tags.
+  Mesen2's conditions are all read.
 - Effect shader language and how user shaders are sandboxed against bad
   input (they only see the G-buffer, so the risk is GPU hangs, not data
   access).

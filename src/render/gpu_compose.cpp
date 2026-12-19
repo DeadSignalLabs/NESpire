@@ -41,11 +41,12 @@ constexpr uint32_t kNone = 0xFFFFFFFFu;
 struct Sections {
     uint32_t lut, lines, events, palettes, fallback, hd_refs, scale, hd_cols, hd_rows, bg_table, bg_count[4], shadow;
 };
-static_assert(HdFrame::kLineRefs == 41, "update compose_layers.comp");
+static_assert(HdFrame::kLineRefs == 97, "update compose_layers.comp");
+static_assert(FrameLog::kSprites == 64, "update compose_layers.comp");
 static_assert(HdFrame::kBgPerLayer == 10, "update compose_layers.comp");
 
 // compose.comp repeats these.
-static_assert(FrameLog::kLineWords == 86, "update compose.comp");
+static_assert(FrameLog::kLineWords == 198, "update compose.comp");
 static_assert(FrameLog::kTileWords == 4, "update compose.comp");
 static_assert(FrameLog::kSpriteWords == 70, "update compose.comp");
 static_assert(FrameLog::kPaletteWords == 8, "update compose.comp");
@@ -389,7 +390,13 @@ void GpuCompose::record(VkCommandBuffer cmd, uint32_t slot, const FrameLog& log,
     };
     last_upload_ = 0;
     put(kLutAt, lut_.data(), kLutWords, kLutWords);
-    put(kLinesAt, log.lines.data(), log.lines.size(), size_t(FrameLog::kLines) * FrameLog::kLineWords);
+    // Line records go up only as far as their sprite count: the shaders
+    // read no further, and most lines use 8 of the 64 slots or fewer.
+    for (int y = 0; y < FrameLog::kLines && size_t(y + 1) * FrameLog::kLineWords <= log.lines.size(); ++y) {
+        const uint32_t* line = log.line(y);
+        put(kLinesAt + uint32_t(y) * FrameLog::kLineWords, line,
+            size_t(FrameLog::kSpriteWords + 2 * FrameLog::sprite_count(line)), FrameLog::kLineWords);
+    }
     put(kEventsAt, log.events.data(), log.events.size(), FrameLog::kMaxEvents);
     put(kPalettesAt, log.palettes.data(), log.palettes.size(),
         size_t(FrameLog::kLines) * FrameLog::kPaletteWords);
@@ -398,7 +405,10 @@ void GpuCompose::record(VkCommandBuffer cmd, uint32_t slot, const FrameLog& log,
 
     const bool refs = (hd_ || effects_) && hd_frame && !hd_frame->refs.empty();
     if (refs) {
-        put(kHdRefsAt, hd_frame->refs.data(), hd_frame->refs.size(), size_t(FrameLog::kLines) * HdFrame::kLineRefs);
+        for (int y = 0; y < FrameLog::kLines && size_t(y + 1) * HdFrame::kLineRefs <= hd_frame->refs.size(); ++y) {
+            put(kHdRefsAt + uint32_t(y) * HdFrame::kLineRefs, &hd_frame->refs[size_t(y) * HdFrame::kLineRefs],
+                size_t(FrameLog::kTiles + FrameLog::sprite_count(log.line(y))), HdFrame::kLineRefs);
+        }
         if (hd_) put(kHdBgAt, hd_frame->backgrounds.data(), HdFrame::kBgSlots, HdFrame::kBgSlots);
     }
     Sections sections{kLutAt, kLinesAt, kEventsAt, kPalettesAt, kFallbackAt, refs ? kHdRefsAt : kNone,

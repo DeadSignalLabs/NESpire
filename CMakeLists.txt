@@ -183,6 +183,14 @@ if(NESPIRE_BUILD_TESTS)
   endif()
   add_test(NAME noac_test COMMAND noac_test)
 
+  # HD pack conditions, on hand-made frame logs (needs no data or GPU).
+  add_executable(hd_conditions_test tests/hd_conditions_test.cpp)
+  target_link_libraries(hd_conditions_test PRIVATE nespire_hd)
+  if(NOT MSVC)
+    target_compile_options(hd_conditions_test PRIVATE -Wall -Wextra)
+  endif()
+  add_test(NAME hd_conditions_test COMMAND hd_conditions_test)
+
   # Draws ROMs with the frame log (on the CPU and with the GPU compose pass)
   # and compares every frame with the reference PPU. Loads libvulkan at run
   # time; with no Vulkan device it checks the CPU compose only.

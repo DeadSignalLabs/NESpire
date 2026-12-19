@@ -87,6 +87,9 @@ const Tables& tables() {
 
 }  // namespace
 
+float Apu::pulse_mix(unsigned sum) { return tables().pulse[std::min(sum, 30u)]; }
+float Apu::tnd_mix(unsigned sum) { return tables().tnd[std::min(sum, 202u)]; }
+
 // --- Channel pieces -----------------------------------------------------------
 
 void Apu::Length::load(uint8_t index) {

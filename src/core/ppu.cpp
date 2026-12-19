@@ -21,6 +21,7 @@ uint8_t reverse_bits(uint8_t b) {
 void Ppu::attach(Mapper* mapper) {
     mapper_ = mapper;
     vt_ = mapper && mapper->has_vt_registers();
+    board_nt_ = mapper && mapper->board_nametables();
 }
 
 void Ppu::power() {
@@ -85,6 +86,7 @@ void Ppu::reset() {
     odd_frame_ = false;
     suppress_vblank_ = false;
     next_ = cur_ = LineSprites{};
+    next_extra_.count = cur_extra_.count = 0;
 }
 
 // --- PPU bus -----------------------------------------------------------------
@@ -143,7 +145,9 @@ uint8_t Ppu::bus_read(uint16_t addr) {
     mapper_->ppu_address(addr, dots_);
     if (addr < 0x2000) return mapper_->chr_read(addr);
     const unsigned page = mapper_->nt_page((addr >> 10) & 3);
-    return vram_[page * 0x400 + (addr & 0x3FF)];
+    if (!board_nt_) return vram_[page * 0x400 + (addr & 0x3FF)];
+    const uint8_t ciram = page < Mapper::kBoardNametable ? vram_[page * 0x400 + (addr & 0x3FF)] : 0;
+    return mapper_->nt_read(addr, ciram);
 }
 
 void Ppu::bus_write(uint16_t addr, uint8_t v) {
@@ -153,7 +157,8 @@ void Ppu::bus_write(uint16_t addr, uint8_t v) {
         mapper_->chr_write(addr, v);
     } else if (addr < 0x3F00) {
         const unsigned page = mapper_->nt_page((addr >> 10) & 3);
-        vram_[page * 0x400 + (addr & 0x3FF)] = v;
+        if (page < Mapper::kBoardNametable) vram_[page * 0x400 + (addr & 0x3FF)] = v;
+        else mapper_->nt_write(addr, v);
     } else if (vt_ && (addr & 0xFF) >= 0x20) {
         vt_palette_[(addr & 0xFF) - 0x20] = v;
     } else {
@@ -392,6 +397,19 @@ void Ppu::evaluate_sprites() {
         next_.x[i] = s[3];
         if (n == 0) next_.has_zero = true;
     }
+    // Past the hardware's 8: the rest in range, in OAM order.
+    next_extra_.count = 0;
+    if (sprite_limit_ || (vt_modes() & 0x0C)) return;
+    for (; n < 64; ++n) {
+        const uint8_t* s = &oam_[n * 4];
+        if (!in_range(s[0])) continue;
+        const int i = next_extra_.count++;
+        next_extra_.index[i] = uint8_t(n);
+        next_extra_.y[i] = s[0];
+        next_extra_.tile[i] = s[1];
+        next_extra_.attr[i] = s[2];
+        next_extra_.x[i] = s[3];
+    }
 }
 
 // When this line's sprite evaluation sets the overflow flag, or -1.
@@ -470,6 +488,46 @@ void Ppu::fetch_sprite(int slot) {
     next_.hi[slot] = hi;
     next_lo2_[slot] = lo2;
     next_hi2_[slot] = hi2;
+    if (slot == 7 && next_extra_.count) fetch_extra_sprites();
+}
+
+// Pattern rows for the sprites past 8, read straight from CHR with the
+// banking as the eighth real fetch left it (MMC2/MMC4 latches, MMC5's
+// sprite set), so the bus and the board see nothing.
+void Ppu::fetch_extra_sprites() {
+    const bool tall = (ctrl_ & 0x20) != 0;
+    const std::vector<uint8_t>& chr = mapper_->chr();
+    if (chr.empty()) {
+        next_extra_.count = 0;
+        return;
+    }
+    for (int i = 0; i < next_extra_.count; ++i) {
+        const uint8_t tile = next_extra_.tile[i];
+        const uint8_t attr = next_extra_.attr[i];
+        int row = scanline_ - next_extra_.y[i];
+        if (attr & 0x80) row = (tall ? 15 : 7) - row;
+        uint16_t addr;
+        if (tall) {
+            const uint16_t table = (tile & 1) ? 0x1000 : 0x0000;
+            const uint8_t index = uint8_t((tile & 0xFE) + (row >= 8 ? 1 : 0));
+            addr = uint16_t(table + index * 16 + (row & 7));
+        } else {
+            addr = uint16_t(((ctrl_ & 0x08) << 9) + tile * 16 + row);
+        }
+        const uint32_t at = mapper_->chr_physical(addr);
+        uint8_t lo = chr[at % chr.size()];
+        uint8_t hi = chr[mapper_->chr_physical(uint16_t(addr + 8)) % chr.size()];
+        if (attr & 0x40) {
+            lo = reverse_bits(lo);
+            hi = reverse_bits(hi);
+        }
+        next_extra_.lo[i] = lo;
+        next_extra_.hi[i] = hi;
+        if (log_on_) {
+            next_extra_.chr[i] = at;
+            mark_chr(at);
+        }
+    }
 }
 
 // --- Output --------------------------------------------------------------------
@@ -519,6 +577,16 @@ void Ppu::draw_pixel() {
                 sp_pal = cur_.attr[i] & 3;
                 sp_behind = (cur_.attr[i] & 0x20) != 0;
                 break;
+            }
+            for (int i = 0; !sp && i < cur_extra_.count; ++i) {
+                const int off = x - cur_extra_.x[i];
+                if (off < 0 || off > 7) continue;
+                const int bit = 7 - off;
+                const uint8_t p = uint8_t(((cur_extra_.hi[i] >> bit) & 1) << 1 | ((cur_extra_.lo[i] >> bit) & 1));
+                if (!p) continue;
+                sp = p;
+                sp_pal = cur_extra_.attr[i] & 3;
+                sp_behind = (cur_extra_.attr[i] & 0x20) != 0;
             }
         }
         // Pens: sprite 0x10 + palette * 4 + pixel; background palette * 4 +
@@ -605,11 +673,10 @@ void Ppu::log_line_start() {
 
     uint32_t* h = log.line(scanline_);
     // Rendering, CPU pixels and the event count are filled in at dot 256.
-    h[0] = uint32_t(mask_) | uint32_t(fine_x_) << 8 | uint32_t(cur_.count) << 12 |
-           (cur_.has_zero ? 1u << 31 : 0u);
+    h[0] = uint32_t(mask_) | uint32_t(fine_x_) << 8 | (cur_.has_zero ? 1u << 31 : 0u);
     h[1] = uint32_t(v_ & 0x7FFF) | palette << 16;
     uint32_t* s = h + FrameLog::kSpriteWords;
-    for (int i = 0; i < FrameLog::kSprites; ++i, s += 2) {
+    for (int i = 0; i < 8; ++i, s += 2) {
         if (i < cur_.count) {
             s[0] = uint32_t(cur_.lo[i]) | uint32_t(cur_.hi[i]) << 8 | uint32_t(cur_.attr[i]) << 16 |
                    uint32_t(cur_.x[i]) << 24;
@@ -617,6 +684,13 @@ void Ppu::log_line_start() {
         } else {
             s[0] = s[1] = 0;
         }
+    }
+    // Extra sprites follow the 8 only when all 8 slots are filled, which
+    // evaluation guarantees.
+    for (int i = 0; i < cur_extra_.count; ++i, s += 2) {
+        s[0] = uint32_t(cur_extra_.lo[i]) | uint32_t(cur_extra_.hi[i]) << 8 |
+               uint32_t(cur_extra_.attr[i]) << 16 | uint32_t(cur_extra_.x[i]) << 24;
+        s[1] = (cur_extra_.chr[i] & 0xFFFFFF) | uint32_t(cur_extra_.index[i] & 63) << 24;
     }
 }
 
@@ -633,6 +707,7 @@ void Ppu::log_line_end() {
             log.fallback.push_back(uint32_t(row[x]) | uint32_t(row[x + 1]) << 16);
         ++log.cpu_lines;
     }
+    FrameLog::set_sprite_count(h, cur_.count + cur_extra_.count);
 }
 
 void Ppu::log_frame_end() {
@@ -717,7 +792,7 @@ void Ppu::step() {
                 load_background_shifters();
                 v_ = uint16_t((v_ & ~0x041F) | (t_ & 0x041F));   // copy horizontal bits
                 if (visible) evaluate_sprites();
-                else next_.count = 0, next_.has_zero = false;
+                else next_.count = next_extra_.count = 0, next_.has_zero = false;
             }
             if (prerender && dot_ >= 280 && dot_ <= 304)
                 v_ = uint16_t((v_ & ~0x7BE0) | (t_ & 0x7BE0));   // copy vertical bits
@@ -736,6 +811,7 @@ void Ppu::step() {
         }
         if (dot_ == 340) {
             cur_ = next_;
+            cur_extra_ = next_extra_;
             std::copy(std::begin(next_lo2_), std::end(next_lo2_), cur_lo2_);
             std::copy(std::begin(next_hi2_), std::end(next_hi2_), cur_hi2_);
         }
@@ -762,6 +838,7 @@ void Ppu::step() {
         odd_frame_ = !odd_frame_;
         ++frame_;
         cur_ = next_;
+        cur_extra_ = next_extra_;
         return;
     }
     if (++dot_ > 340) {

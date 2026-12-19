@@ -127,11 +127,13 @@ int make(int argc, char** argv) {
     int scale = 4;
     long frames = 1800;
     bool smooth = true;
+    bool sprite_limit = true;
     for (int i = 4; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--scale" && i + 1 < argc) scale = std::atoi(argv[++i]);
         else if (a == "--frames" && i + 1 < argc) frames = std::atol(argv[++i]);
         else if (a == "--style" && i + 1 < argc) smooth = std::strcmp(argv[++i], "nearest") != 0;
+        else if (a == "--no-sprite-limit") sprite_limit = false;
     }
     Cartridge cart;
     Console console;
@@ -139,6 +141,7 @@ int make(int argc, char** argv) {
     const bool by_data = cart.chr.empty();
     console.ppu().set_draw_pixels(false);
     console.ppu().set_frame_log(true);
+    console.ppu().set_sprite_limit(sprite_limit);
 
     // (tile key, palette) -> the tile's bytes, in the order first seen.
     struct Seen { std::string key; uint32_t palette; uint8_t data[16]; };
@@ -182,7 +185,7 @@ int make(int argc, char** argv) {
             for (int t = 0; t < FrameLog::kTiles; ++t)
                 add(line[FrameLog::kTileWords + t * 2 + 1] & 0xFFFFFF,
                     ((line[FrameLog::kTileWords + t * 2] >> 16) & 3) * 4);
-            const int sprites = int((line[0] >> 12) & 0xF);
+            const int sprites = FrameLog::sprite_count(line);
             for (int s = 0; s < sprites; ++s)
                 add(line[FrameLog::kSpriteWords + s * 2 + 1] & 0xFFFFFF,
                     0x10 + ((line[FrameLog::kSpriteWords + s * 2] >> 16) & 3) * 4);
@@ -238,6 +241,7 @@ int check(int argc, char** argv) {
     bool time_only = false;
     const char* manifest = nullptr;
     int max_scale = 0;
+    bool sprite_limit = true;
     for (int i = 4; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--frames" && i + 1 < argc) frames = std::atol(argv[++i]);
@@ -246,6 +250,7 @@ int check(int argc, char** argv) {
         else if (a == "--time-only") time_only = true;
         else if (a == "--manifest" && i + 1 < argc) manifest = argv[++i];
         else if (a == "--max-scale" && i + 1 < argc) max_scale = std::atoi(argv[++i]);
+        else if (a == "--no-sprite-limit") sprite_limit = false;
     }
     HdPack pack;
     std::string error;
@@ -264,6 +269,7 @@ int check(int argc, char** argv) {
     // Both outputs: the reference frame to compare with, and the log.
     console.ppu().set_draw_pixels(true);
     console.ppu().set_frame_log(true);
+    console.ppu().set_sprite_limit(sprite_limit);
 
     uint32_t lut[512];
     for (int i = 0; i < 512; ++i) lut[i] = rgba(i & 0x3F);
@@ -338,8 +344,10 @@ int main(int argc, char** argv) {
     if (argc >= 4 && std::strcmp(argv[1], "check") == 0) return check(argc, argv);
     std::fprintf(stderr,
                  "usage: %s make <rom.nes> <out folder> [--scale N] [--style nearest|epx] [--frames N]\n"
+                 "              [--no-sprite-limit]\n"
                  "       %s check <rom.nes> <pack folder> [--frames N] [--png out.png] [--device TEXT]\n"
-                 "              [--time-only] [--manifest game.toml] [--max-scale N]\n",
+                 "              [--time-only] [--manifest game.toml] [--max-scale N]\n"
+                 "              [--no-sprite-limit]\n",
                  argv[0], argv[0]);
     return 2;
 }

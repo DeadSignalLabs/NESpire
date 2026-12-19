@@ -7,16 +7,19 @@
 //
 // Per visible line, one fixed-size record:
 //   header word 0  bits 0-7 $2001 mask, 8-10 fine x, 11 rendering on at
-//                  dot 1, 12-15 sprite count, 16-24 first dot drawn by the
-//                  CPU (257 = none), 31 slot 0 is sprite 0
+//                  dot 1, 16-24 first dot drawn by the CPU (257 = none),
+//                  31 slot 0 is sprite 0
 //   header word 1  bits 0-14 v, 16-31 index into `palettes`
 //   header word 2  bits 0-15 first event, 16-31 event count
-//   header word 3  bits 0-15 row in `fallback` (0xFFFF = none)
+//   header word 3  bits 0-15 row in `fallback` (0xFFFF = none), 16-22
+//                  sprite count (0-64)
 //   33 background tiles, 2 words each, in the order the shifters load them
 //   (0-1 prefetched on the line before, 2-32 fetched on this line):
 //     word 0  pattern low | pattern high << 8 | palette << 16
 //     word 1  CHR address of the pattern row, physical (tile id = addr >> 4)
-//   8 sprites, 2 words each, as fetched for this line:
+//   64 sprite slots, 2 words each, in OAM order: the 8 the PPU fetched
+//   for this line, then with the sprite limit off (Ppu::set_sprite_limit)
+//   the rest in range. Slots past the count hold stale data:
 //     word 0  pattern low | pattern high << 8 | attributes << 16 | x << 24
 //             (pattern bytes already flipped horizontally)
 //     word 1  bits 0-23 physical CHR address of the row, 24-29 OAM index
@@ -46,11 +49,11 @@ struct FrameLog {
     static constexpr int kWidth = 256;
     static constexpr int kLines = 240;
     static constexpr int kTiles = 33;
-    static constexpr int kSprites = 8;
+    static constexpr int kSprites = 64;
     static constexpr int kHeaderWords = 4;
     static constexpr int kTileWords = kHeaderWords;
     static constexpr int kSpriteWords = kTileWords + kTiles * 2;
-    static constexpr int kLineWords = kSpriteWords + kSprites * 2;   // 86
+    static constexpr int kLineWords = kSpriteWords + kSprites * 2;   // 198
     static constexpr int kMaxEvents = 4096;
     static constexpr int kPaletteWords = 8;     // 32 bytes
     static constexpr int kFallbackWords = 128;  // 256 pixels, 16 bits each
@@ -72,6 +75,10 @@ struct FrameLog {
 
     uint32_t* line(int y) { return &lines[size_t(y) * kLineWords]; }
     const uint32_t* line(int y) const { return &lines[size_t(y) * kLineWords]; }
+    static int sprite_count(const uint32_t* line) { return int((line[3] >> 16) & 0x7F); }
+    static void set_sprite_count(uint32_t* line, int n) {
+        line[3] = (line[3] & 0xFFFFu) | uint32_t(n) << 16;
+    }
 
     // Read by the compose pass.
     std::vector<uint32_t> lines;

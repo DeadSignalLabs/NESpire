@@ -60,6 +60,18 @@ public:
     void set_swapped_duty(bool on) { swapped_duty_ = on; }
     bool swapped_duty() const { return swapped_duty_; }
 
+    // Cartridge sound (expansion audio). The board keeps its own level and
+    // hands over each change, in mixer units (the APU at full level is
+    // about 1.0), so the APU's state doesn't grow for it.
+    void add_board_delta(float delta) {
+        if (delta != 0.0f) add_delta(delta);
+    }
+    // The 2A03's mixer curves (NESdev wiki, "APU Mixer"), for boards whose
+    // channels sound like the APU's: pulse_mix(pulse 1 + pulse 2), 0-30;
+    // tnd_mix(3 * triangle + 2 * noise + DMC), 0-202.
+    static float pulse_mix(unsigned sum);
+    static float tnd_mix(unsigned sum);
+
 private:
     struct Length {
         uint8_t counter = 0;

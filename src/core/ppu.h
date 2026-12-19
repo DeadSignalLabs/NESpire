@@ -63,6 +63,15 @@ public:
     void set_frame_log(bool on);
     bool draw_pixels() const { return draw_pixels_; }
     bool frame_log_on() const { return log_on_; }
+
+    // With the limit off, every sprite in range on a line is drawn, not
+    // just the first 8 the hardware fetches. Display only: evaluation, the
+    // overflow flag, sprite 0 hit and the fetches mappers see stay as on
+    // hardware, and the extra sprites' patterns are read without bus side
+    // effects, so emulation state (and save states) are unaffected. Not on
+    // VT boards in their 16-colour or extended sprite modes.
+    void set_sprite_limit(bool on) { sprite_limit_ = on; }
+    bool sprite_limit() const { return sprite_limit_; }
     // The last finished frame's log (finished when vblank starts).
     const FrameLog& frame_log() const { return logs_[done_]; }
     // True if the last finished frame was drawn in full into framebuffer().
@@ -98,6 +107,7 @@ private:
     void evaluate_sprites();
     int overflow_scan_dot() const;
     void fetch_sprite(int slot);
+    void fetch_extra_sprites();
     void draw_pixel();
     uint8_t sprite_pixel(int i, int off, uint8_t modes) const;
     void check_sprite0();
@@ -114,6 +124,7 @@ private:
     void mark_chr(uint32_t physical);
 
     Mapper* mapper_ = nullptr;
+    bool board_nt_ = false;   // mapper_->board_nametables()
 
     // Registers.
     uint8_t ctrl_ = 0, mask_ = 0;
@@ -151,6 +162,20 @@ private:
         uint32_t chr[8]{};          // physical CHR address of the row (frame log only)
     };
     LineSprites next_, cur_;
+
+    // Sprites past the hardware's 8, with the sprite limit off. Kept out of
+    // LineSprites and save states: they only change pixels, and states are
+    // taken between frames, before the pre-render line clears them.
+    static constexpr int kExtraSprites = 64 - 8;
+    struct ExtraSprites {
+        int count = 0;
+        uint8_t y[kExtraSprites]{}, tile[kExtraSprites]{}, attr[kExtraSprites]{}, x[kExtraSprites]{};
+        uint8_t lo[kExtraSprites]{}, hi[kExtraSprites]{};   // already flipped horizontally
+        uint8_t index[kExtraSprites]{};
+        uint32_t chr[kExtraSprites]{};
+    };
+    ExtraSprites next_extra_, cur_extra_;
+    bool sprite_limit_ = true;
 
     // Memory.
     std::array<uint8_t, 256> oam_{};

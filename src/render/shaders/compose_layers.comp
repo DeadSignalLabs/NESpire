@@ -44,7 +44,7 @@ layout(push_constant) uniform Sections {
     uint events;
     uint palettes;
     uint fallback;
-    uint hd_refs;    // 41 words per line, or kNone
+    uint hd_refs;    // 97 words per line, or kNone
     uint scale;      // output pixels per NES pixel
     uint hd_cols;    // atlas tiles per row of hd_tex
     uint hd_rows;    // atlas rows per layer of hd_tex
@@ -57,12 +57,13 @@ layout(push_constant) uniform Sections {
 
 const uint kNone = 0xFFFFFFFFu;
 const uint kCaster = 0x80000000u;
-const uint kLineWords = 86u;
+const uint kLineWords = 198u;
 const uint kTileWords = 4u;
 const uint kSpriteWords = 70u;
 const uint kPaletteWords = 8u;
 const uint kFallbackWords = 128u;
-const uint kLineRefs = 41u;
+const uint kLineRefs = 97u;
+const uint kSprites = 64u;
 const uint kBgPerLayer = 10u;
 const uint kEventMask = 0u, kEventFineX = 1u, kEventPalette = 2u, kEventV = 3u;
 const uint kMaxLayers = 10u;
@@ -207,8 +208,8 @@ void main() {
 
     // Sprites over this pixel; the first opaque behind-background one.
     const bool sprites_on = (mask & 0x10u) != 0u && (x >= 8u || (mask & 0x04u) != 0u);
-    const uint sprites = sprites_on ? (h0 >> 12) & 0xFu : 0u;
-    uint first_behind = 8u;
+    const uint sprites = sprites_on ? (h3 >> 16) & 0x7Fu : 0u;
+    uint first_behind = kSprites;
     for (uint i = 0u; i < sprites; ++i) {
         const uint s = w[line + kSpriteWords + i * 2u];
         const int off = int(x) - int(s >> 24);

@@ -172,6 +172,33 @@ bool HdPack::load(const std::string& path, std::string& error, int max_scale) {
     std::map<std::string, uint32_t> names;   // condition name -> index
     bool any_data = false, any_index = false;
 
+    // Mesen's built-in conditions, used by name without a <condition> line:
+    // added the first time a line uses one (sppalette0-3 from version 107).
+    auto builtin = [&](const std::string& name) -> bool {
+        Condition c;
+        c.name = name;
+        if (name == "hmirror") c.type = Cond::HMirror;
+        else if (name == "vmirror") c.type = Cond::VMirror;
+        else if (name == "bgpriority") c.type = Cond::BgPriority;
+        else if (version_ >= 107 && name.size() == 10 && name.compare(0, 9, "sppalette") == 0 && name[9] >= '0' &&
+                 name[9] <= '3') {
+            c.type = Cond::SpritePalette;
+            c.a = uint32_t(name[9] - '0');
+        } else {
+            return false;
+        }
+        names[name] = uint32_t(conditions_.size());
+        conditions_.push_back(std::move(c));
+        return true;
+    };
+    static const char* ops[] = {"==", "!=", ">", "<", "<=", ">="};
+    auto parse_op = [&](const std::string& op, uint8_t& out) {
+        const auto it = std::find(std::begin(ops), std::end(ops), op);
+        if (it == std::end(ops)) return false;
+        out = uint8_t(it - std::begin(ops));
+        return true;
+    };
+
     // A tile in a <tile> or <condition> line: a CHR ROM tile number (hex
     // from version 104, decimal before) or 32 hex digits of CHR RAM data.
     auto parse_tile = [&](const std::string& s, uint64_t& key, bool count) {
@@ -209,6 +236,7 @@ bool HdPack::load(const std::string& path, std::string& error, int max_scale) {
                     name = trim(name.substr(1));
                 }
                 auto it = names.find(name);
+                if (it == names.end() && builtin(name)) it = names.find(name);
                 if (it == names.end()) {
                     ++stats_.unknown_conditions;   // Mesen drops it, matching more widely
                     continue;
@@ -264,11 +292,7 @@ bool HdPack::load(const std::string& path, std::string& error, int max_scale) {
                 const bool constant = type.find("Constant") != std::string::npos;
                 const bool ppu = type.compare(0, 3, "ppu") == 0;
                 c.type = constant ? Cond::MemoryCheckConstant : Cond::MemoryCheck;
-                static const char* ops[] = {"==", "!=", ">", "<", "<=", ">="};
-                ok = f.size() >= 5 && parse_number(f[2], 16, a) && parse_number(f[4], 16, b);
-                const auto op = std::find(std::begin(ops), std::end(ops), f.size() >= 4 ? f[3] : "");
-                ok = ok && op != std::end(ops);
-                if (ok) c.op = uint8_t(op - std::begin(ops));
+                ok = f.size() >= 5 && parse_number(f[2], 16, a) && parse_number(f[4], 16, b) && parse_op(f[3], c.op);
                 long mask = 0xFF;
                 if (ok && f.size() >= 6) ok = parse_number(f[5], 16, mask);
                 c.mask = uint8_t(mask);
@@ -283,6 +307,16 @@ bool HdPack::load(const std::string& path, std::string& error, int max_scale) {
                 c.type = Cond::FrameRange;
                 c.a = uint32_t(a);
                 c.b = uint32_t(b);
+            } else if (type == "positionCheckX" || type == "positionCheckY" || type == "originPositionCheckX" ||
+                       type == "originPositionCheckY") {
+                // name,type,op,operand: decimal, version 108 on (Mesen).
+                c.type = type == "positionCheckX"         ? Cond::PositionCheckX
+                         : type == "positionCheckY"       ? Cond::PositionCheckY
+                         : type == "originPositionCheckX" ? Cond::OriginPositionCheckX
+                                                          : Cond::OriginPositionCheckY;
+                ok = version_ >= 108 && f.size() == 4 && parse_op(f[2], c.op) && parse_number(f[3], 10, a) &&
+                     a >= 0 && a <= 0xFFFF;
+                c.a = uint32_t(a);
             } else if (type == "hmirror" || type == "vmirror" || type == "bgpriority") {
                 c.type = type == "hmirror" ? Cond::HMirror : type == "vmirror" ? Cond::VMirror : Cond::BgPriority;
             } else {
@@ -509,10 +543,26 @@ bool HdMatcher::sprite_at(int index, uint64_t key, uint32_t palette) const {
     return false;
 }
 
-bool HdMatcher::holds(const HdPack& pack, const HdPack::Use& use, int x, int y, int attr, bool sprite,
-                      const Context& ctx) {
+namespace {
+
+bool compare(uint8_t op, uint32_t a, uint32_t b) {
+    switch (op) {
+    case 0: return a == b;
+    case 1: return a != b;
+    case 2: return a > b;
+    case 3: return a < b;
+    case 4: return a <= b;
+    default: return a >= b;
+    }
+}
+
+}  // namespace
+
+bool HdMatcher::holds(const HdPack& pack, const HdPack::Use& use, const Where& w, const Context& ctx) {
     const HdPack::Condition& c = pack.conditions_[use.index];
     using Cond = HdPack::Cond;
+    const int x = w.x, y = w.y, attr = w.attr;
+    const bool sprite = w.sprite;
     bool r = false;
     switch (c.type) {
     case Cond::TileAtPosition:
@@ -535,16 +585,25 @@ bool HdMatcher::holds(const HdPack& pack, const HdPack::Use& use, int x, int y, 
         const Peek& peek = *ctx.peek;
         const uint8_t a = peek ? uint8_t(peek(c.a) & c.mask) : 0;
         const uint8_t b = c.type == Cond::MemoryCheck ? (peek ? uint8_t(peek(c.b) & c.mask) : 0) : uint8_t(c.b);
-        switch (c.op) {
-        case 0: r = a == b; break;
-        case 1: r = a != b; break;
-        case 2: r = a > b; break;
-        case 3: r = a < b; break;
-        case 4: r = a <= b; break;
-        default: r = a >= b; break;
-        }
+        r = compare(c.op, a, b);
         break;
     }
+    // Unsigned, as Mesen: an origin left of or above the screen is huge.
+    case Cond::PositionCheckX:
+        r = compare(c.op, uint32_t(x), c.a);
+        break;
+    case Cond::PositionCheckY:
+        r = compare(c.op, uint32_t(y), c.a);
+        break;
+    case Cond::OriginPositionCheckX:
+        r = compare(c.op, uint32_t(w.ox), c.a);
+        break;
+    case Cond::OriginPositionCheckY:
+        r = compare(c.op, uint32_t(w.oy), c.a);
+        break;
+    case Cond::SpritePalette:
+        r = sprite && uint32_t(attr & 3) == c.a;
+        break;
     case Cond::FrameRange:
         r = c.a != 0 && ctx.frame % c.a >= c.b;
         break;
@@ -561,22 +620,20 @@ bool HdMatcher::holds(const HdPack& pack, const HdPack::Use& use, int x, int y, 
     return r != use.negate;
 }
 
-bool HdMatcher::all_hold(const HdPack& pack, uint32_t at, uint32_t n, int x, int y, int attr, bool sprite,
-                         const Context& ctx) {
+bool HdMatcher::all_hold(const HdPack& pack, uint32_t at, uint32_t n, const Where& w, const Context& ctx) {
     for (uint32_t i = 0; i < n; ++i)
-        if (!holds(pack, pack.uses_[at + i], x, y, attr, sprite, ctx)) return false;
+        if (!holds(pack, pack.uses_[at + i], w, ctx)) return false;
     return true;
 }
 
-uint32_t HdMatcher::find(const HdPack& pack, uint64_t key, uint32_t palette, int x, int y, int attr, bool sprite,
-                         const Context& ctx) {
+uint32_t HdMatcher::find(const HdPack& pack, uint64_t key, uint32_t palette, const Where& w, const Context& ctx) {
     // The tile's own palette first; its default art only if it has none.
     const HdPack::Bucket* b = pack.bucket(key, palette);
     if (!b) b = pack.bucket(key, kDefaultPalette);
     if (!b) return 0;
     for (uint32_t e : b->entries) {
         const HdPack::Entry& entry = pack.entries_[e];
-        if (all_hold(pack, entry.uses_at, entry.uses, x, y, attr, sprite, ctx)) return e + 1;
+        if (all_hold(pack, entry.uses_at, entry.uses, w, ctx)) return e + 1;
     }
     return 0;
 }
@@ -622,7 +679,7 @@ void HdMatcher::build(const HdPack* pack, const EffectManifest* fx, const FrameL
             screen_.bg_key[i] = key_of(w1 & 0xFFFFFF);
             screen_.bg_palette[i] = pal[0] << 24 | pal[base + 1] << 16 | pal[base + 2] << 8 | pal[base + 3];
         }
-        const int sprites = std::min(int((line[0] >> 12) & 0xF), FrameLog::kSprites);
+        const int sprites = std::min(FrameLog::sprite_count(line), FrameLog::kSprites);
         screen_.sprites[size_t(y)] = uint8_t(sprites);
         for (int s = 0; s < sprites; ++s) {
             const uint32_t w0 = line[FrameLog::kSpriteWords + s * 2], w1 = line[FrameLog::kSpriteWords + s * 2 + 1];
@@ -637,7 +694,7 @@ void HdMatcher::build(const HdPack* pack, const EffectManifest* fx, const FrameL
 
     // Pass 2: art and shadow flags for each drawn tile.
     const Context ctx{pack, frame, &peek};
-    auto lookup = [&](uint64_t key, uint32_t palette, int x, int y, int attr, bool sprite) -> uint32_t {
+    auto lookup = [&](uint64_t key, uint32_t palette, const Where& w) -> uint32_t {
         if (!pack) return 0;
         ++looked_up_;
         // Tiles whose first candidate has no conditions always get it, so
@@ -665,7 +722,7 @@ void HdMatcher::build(const HdPack* pack, const EffectManifest* fx, const FrameL
             }
             if (ref == UINT32_MAX) ref = b->entries[0] + 1;
         } else {
-            ref = find(*pack, key, palette, x, y, attr, sprite, ctx);
+            ref = find(*pack, key, palette, w, ctx);
         }
         if (ref) ++matched_;
         return ref;
@@ -680,16 +737,32 @@ void HdMatcher::build(const HdPack* pack, const EffectManifest* fx, const FrameL
             const int x = std::max(0, t * 8 - fine_x);
             if (x > 255) continue;
             const size_t i = size_t(y) * FrameLog::kTiles + size_t(t);
-            uint32_t ref = lookup(screen_.bg_key[i], screen_.bg_palette[i], x, y, 0, false);
-            const uint32_t tile = (line[FrameLog::kTileWords + t * 2 + 1] & 0xFFFFFF) >> 4;
+            const uint32_t addr = line[FrameLog::kTileWords + t * 2 + 1] & 0xFFFFFF;
+            Where w;
+            w.x = x;
+            w.y = y;
+            w.ox = t * 8 - fine_x;
+            w.oy = y - int(addr & 7);   // the fetched row is the row within the tile
+            uint32_t ref = lookup(screen_.bg_key[i], screen_.bg_palette[i], w);
+            const uint32_t tile = addr >> 4;
             if (fx && fx->background_casts(tile)) ref |= HdFrame::kCaster;
             refs[t] = ref;
         }
         for (int s = 0; s < screen_.sprites[size_t(y)]; ++s) {
             const size_t i = size_t(y) * FrameLog::kSprites + size_t(s);
-            uint32_t ref = lookup(screen_.sp_key[i], screen_.sp_palette[i], std::min(255, int(screen_.sp_x[i])), y,
-                                  screen_.sp_attr[i], true);
-            const uint32_t tile = (line[FrameLog::kSpriteWords + s * 2 + 1] & 0xFFFFFF) >> 4;
+            const uint32_t addr = line[FrameLog::kSpriteWords + s * 2 + 1] & 0xFFFFFF;
+            Where w;
+            w.x = std::min(255, int(screen_.sp_x[i]));
+            w.y = y;
+            w.attr = screen_.sp_attr[i];
+            w.sprite = true;
+            // The top-left of the (8x8 half of the) sprite on screen: the
+            // fetched row counts from the bottom when flipped vertically.
+            const int row = int(addr & 7);
+            w.ox = screen_.sp_x[i];
+            w.oy = y - ((w.attr & 0x80) ? 7 - row : row);
+            uint32_t ref = lookup(screen_.sp_key[i], screen_.sp_palette[i], w);
+            const uint32_t tile = addr >> 4;
             if (fx && fx->sprite_casts(tile, y)) ref |= HdFrame::kCaster;
             refs[FrameLog::kTiles + s] = ref;
         }
@@ -703,7 +776,7 @@ void HdMatcher::build(const HdPack* pack, const EffectManifest* fx, const FrameL
             const size_t layer = size_t(p / HdFrame::kBgPerLayer);
             for (size_t b = 0; b < pack->backgrounds_.size(); ++b) {
                 const auto& bg = pack->backgrounds_[b];
-                if (bg.priority != p || !all_hold(*pack, bg.uses_at, bg.uses, 0, 0, 0, false, ctx)) continue;
+                if (bg.priority != p || !all_hold(*pack, bg.uses_at, bg.uses, Where{}, ctx)) continue;
                 out.backgrounds[layer * HdFrame::kBgPerLayer + out.bg_count[layer]++] = uint32_t(b);
                 break;
             }

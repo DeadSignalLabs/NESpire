@@ -8,6 +8,7 @@ bool Console::load(const Cartridge& cart, std::string& error) {
     state_tag_ = uint32_t(cart.mapper) | uint32_t(cart.submapper) << 12 |
                  uint32_t(cart.prg.size() / 0x4000) << 16;
     vt_ = mapper_->has_vt_registers();
+    board_audio_ = mapper_->has_audio();
     ppu_.attach(mapper_.get());
     power();
     return true;
@@ -50,6 +51,7 @@ void Console::clock_devices(int dots) {
 
 // The rest of a CPU cycle after its bus access.
 inline void Console::end_cycle() {
+    if (board_audio_) apu_.add_board_delta(mapper_->take_audio_delta());
     apu_.clock();
     ++cycles_;
     if (!dmc_dma_ && apu_.dmc_dma_request()) {
@@ -184,8 +186,10 @@ void Console::write(uint16_t addr, uint8_t v) {
     if (addr < 0x2000) {
         ram_[addr & 0x7FF] = v;
     } else if (addr < 0x4000) {
-        if (!vt_ || (addr & 0x18) == 0) ppu_.write_register(addr, v);
-        else if (addr & 0x10) mapper_->vt_write(0x2000 | (addr & 0x1F), v);
+        if (!vt_ || (addr & 0x18) == 0) {
+            ppu_.write_register(addr, v);
+            mapper_->ppu_register_write(addr, v);
+        } else if (addr & 0x10) mapper_->vt_write(0x2000 | (addr & 0x1F), v);
     } else if (addr < 0x4014 || addr == 0x4015 || addr == 0x4017) {
         apu_.write(addr, v);
     } else if (addr == 0x4014) {

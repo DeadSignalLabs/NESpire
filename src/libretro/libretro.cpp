@@ -71,6 +71,7 @@ bool model_applied = false;
 // Video options (core options, see retro_set_environment).
 bool want_gpu = true;     // draw with the GPU compose pass when Vulkan allows
 bool gpu_check = false;   // also draw on the CPU and compare (debugging)
+bool sprite_limit = true;   // false: draw every sprite on a line, not just 8
 uint64_t check_reported = 0;   // mismatches already logged
 uint64_t check_logged = 0;     // frame count at the last summary
 // HD pack, chosen at load time (the output size can't change after that).
@@ -186,14 +187,18 @@ void read_options() {
     if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
         want_model = std::strcmp(var.value, "NES-on-a-Chip") == 0 ? nespire::ConsoleModel::Noac
                                                                   : nespire::ConsoleModel::Nes;
+    var = {"nespire_sprite_limit", nullptr};
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+        sprite_limit = std::strcmp(var.value, "disabled") != 0;
     var = {"nespire_gpu_check", nullptr};
     if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
         gpu_check = std::strcmp(var.value, "enabled") == 0;
     // For frontends without an options menu, and scripted tests:
-    // NESPIRE_RENDERER=gpu|reference, NESPIRE_GPU_CHECK=0|1.
+    // NESPIRE_RENDERER=gpu|reference, NESPIRE_GPU_CHECK=0|1, NESPIRE_SPRITE_LIMIT=0|1.
     if (const char* env = std::getenv("NESPIRE_CONSOLE"))   // nes|noac
         want_model = std::strcmp(env, "noac") == 0 ? nespire::ConsoleModel::Noac : nespire::ConsoleModel::Nes;
     if (const char* env = std::getenv("NESPIRE_GPU_CHECK")) gpu_check = env[0] == '1';
+    if (const char* env = std::getenv("NESPIRE_SPRITE_LIMIT")) sprite_limit = env[0] != '0';
     if (const char* env = std::getenv("NESPIRE_RENDERER")) want_gpu = std::strcmp(env, "reference") != 0;
     if (const char* env = std::getenv("NESPIRE_HD")) want_hd = env[0] != '0';
     if (const char* env = std::getenv("NESPIRE_HD_MAX_SCALE")) hd_max_scale = std::atoi(env);   // 0 = native
@@ -278,6 +283,7 @@ void choose_ppu_outputs() {
     const bool was_logging = ppu.frame_log_on();
     ppu.set_frame_log(gpu);
     ppu.set_draw_pixels(!gpu || gpu_check || !was_logging);
+    ppu.set_sprite_limit(sprite_limit);
 }
 
 // <system folder>/<sub>/<ROM file name without extension><suffix>, or ""
@@ -454,6 +460,7 @@ RETRO_API void retro_set_environment(retro_environment_t cb) {
         {"nespire_hd_packs", "HD packs (applies when a game is loaded); enabled|disabled"},
         {"nespire_hd_scale", "HD pack scale limit (auto: 2x on ARM); auto|native|4|3|2|1"},
         {"nespire_shadows", "Drop shadows (applies when a game is loaded); manifest|all sprites|off"},
+        {"nespire_sprite_limit", "Sprite limit (disabled: no flicker past 8 sprites a line; games that hide sprites behind it show them); enabled|disabled"},
         {"nespire_console", "Console (NES-on-a-Chip: famiclone duty cycles and palette); NES|NES-on-a-Chip"},
         {"nespire_gpu_check", "Check GPU frames against the reference PPU (debug, slower); disabled|enabled"},
         {nullptr, nullptr},
@@ -540,7 +547,11 @@ RETRO_API bool retro_load_game(const retro_game_info* game) {
         if (addr >= 0x3F00) return snap.palette[addr & 0x1F];
         if (addr >= 0x2000) {
             const unsigned quadrant = (addr >> 10) & 3;
-            return snap.nametables[(console.mapper()->nt_page(quadrant) * 0x400 + (addr & 0x3FF)) & 0xFFF];
+            const unsigned page = console.mapper()->nt_page(quadrant);
+            // Board nametables (MMC5 ExRAM, fill) aren't in the snapshot:
+            // read the board's as it is now.
+            if (page >= nespire::Mapper::kBoardNametable) return console.mapper()->nt_peek(uint16_t(addr));
+            return snap.nametables[(page * 0x400 + (addr & 0x3FF)) & 0xFFF];
         }
         const auto& chr = console.mapper()->chr();
         const uint32_t physical = console.mapper()->chr_physical(uint16_t(addr));
