@@ -44,7 +44,7 @@ public:
     void shutdown();
     bool ready() const { return pipeline_ != VK_NULL_HANDLE; }
 
-    // 512 entries: the 9-bit pixel value (colour index | emphasis << 6) to an
+    // 512 entries: the 9-bit pixel value (color index | emphasis << 6) to an
     // RGBA8 word (R in the low byte). Takes effect from the next record().
     void set_lut(const uint32_t* lut512);
 

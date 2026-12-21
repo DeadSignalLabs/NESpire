@@ -11,7 +11,7 @@
 //     Plays the ROM with the pack on the GPU compose pass and compares every
 //     frame with the reference PPU's frame, each pixel repeated `scale`
 //     times. With a `nearest` pack every frame must match, except where the
-//     game changes the palette mid-line or uses greyscale or emphasis (HD
+//     game changes the palette mid-line or uses grayscale or emphasis (HD
 //     art doesn't follow those yet). --png saves the last frame;
 //     --time-only skips the readback and the comparison, to time compose;
 //     --manifest adds a game's effects (drop shadows), so frames won't match;
@@ -75,12 +75,12 @@ bool write_png(const std::string& path, uint32_t w, uint32_t h, const uint32_t* 
     return png_image_write_to_file(&png, path.c_str(), 0, rgba, 0, nullptr) != 0;
 }
 
-uint32_t rgba(int colour) {
-    const Rgb c = ntsc_palette()[colour & 0x3F];
+uint32_t rgba(int color) {
+    const Rgb c = ntsc_palette()[color & 0x3F];
     return 0xFF000000u | uint32_t(c.b) << 16 | uint32_t(c.g) << 8 | c.r;
 }
 
-// One pass of EPX (Scale2x) over a grid of colour indices.
+// One pass of EPX (Scale2x) over a grid of color indices.
 std::vector<uint8_t> epx(const std::vector<uint8_t>& in, int n) {
     std::vector<uint8_t> out(size_t(4) * n * n);
     auto at = [&](int x, int y) { return in[size_t(std::clamp(y, 0, n - 1)) * n + std::clamp(x, 0, n - 1)]; };
@@ -210,12 +210,12 @@ int make(int argc, char** argv) {
             const Seen& s = seen[first + k];
             const int tx = int(k % per_row) * size, ty = int(k / per_row) * size;
             const auto px = tile_pixels(s.data, scale, smooth);
-            const int colours[4] = {0, int((s.palette >> 16) & 0x3F), int((s.palette >> 8) & 0x3F),
+            const int colors[4] = {0, int((s.palette >> 16) & 0x3F), int((s.palette >> 8) & 0x3F),
                                     int(s.palette & 0x3F)};
             for (int y = 0; y < size; ++y)
                 for (int x = 0; x < size; ++x) {
                     const uint8_t v = px[size_t(y) * size + x];
-                    pixels[size_t(ty + y) * w + size_t(tx + x)] = v ? rgba(colours[v]) : 0;
+                    pixels[size_t(ty + y) * w + size_t(tx + x)] = v ? rgba(colors[v]) : 0;
                 }
             char pal[9];
             std::snprintf(pal, sizeof pal, "%08X", s.palette);   // sprite palettes start FF

@@ -24,7 +24,7 @@ using nlohmann::json;
 
 namespace {
 
-// Opcodes whose result depends on analogue effects of the real chip
+// Opcodes whose result depends on analog effects of the real chip
 // ("magic" constants, bus conflicts with the high address byte, or JAM).
 // Tom Harte's data models one particular chip; a mismatch here is reported
 // but does not fail the run.

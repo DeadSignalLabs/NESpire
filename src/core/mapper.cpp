@@ -23,7 +23,7 @@ void Mapper::serialize(State& s) {
 }
 
 // A board in a VT console's cartridge slot. The slot has only PPU A0-A12,
-// and a 16-colour row's 32-byte tile takes the 2-colour address with its
+// and a 16-color row's 32-byte tile takes the 2-color address with its
 // bits 4-8 (tile number bits 0-4) moved up one: bit 4 then picks planes
 // 0-1 or 2-3, A10-A12 stay as they were, and tile number bit 5 is lost.
 // So tile n is at table + (n & $C0) * 16 + (n & $1F) * 32, and tiles n and
@@ -440,7 +440,7 @@ public:
           alt_irq_(mmc6 || (cart.nes2 && cart.submapper == 4)),
           // iNES 1.0 headers can't tell MMC3 from MMC6 unless we know the
           // game; leave RAM open there, as most emulators do. NES 2.0
-          // submapper 0 gets real $A001 behaviour.
+          // submapper 0 gets real $A001 behavior.
           ram_protect_(cart.nes2 && cart.submapper == 0) {
         if (mmc6_) prg_ram_.assign(1024, 0);
         else if (prg_ram_.empty()) prg_ram_.assign(8192, 0);
@@ -1186,7 +1186,7 @@ bool is_mmc6(const Cartridge& cart) {
 // The IRQ counter follows MMC3 rules, clocked by PPU A12 rises or, with
 // $410B bit 7, by HSYNC.
 //
-// Pattern fetches follow the $2010 video modes (vt_pattern_read): 16-colour
+// Pattern fetches follow the $2010 video modes (vt_pattern_read): 16-color
 // rows take 32 bytes, and the extended modes put palette or OAM bits into
 // the address. Not here yet: the VT DMA modes ($4034) and the second APU.
 class OneBus final : public Mapper {
@@ -1239,8 +1239,8 @@ public:
     uint32_t chr_physical(uint16_t addr) const override { return uint32_t(chr_linear(addr) % chr_.size()); }
 
     uint8_t vt_pattern_read(uint16_t addr, bool sprite, bool high, unsigned ext) override {
-        // $2010: bit 1/2 16-colour background/sprites, bit 4/3 extended
-        // background/sprites, bit 6 the other 16-colour byte order (VT09?).
+        // $2010: bit 1/2 16-color background/sprites, bit 4/3 extended
+        // background/sprites, bit 6 the other 16-color byte order (VT09?).
         const uint8_t modes = vt_[0];
         const bool extended = modes & (sprite ? 0x08 : 0x10);
         const bool wide = modes & (sprite ? 0x04 : 0x02);

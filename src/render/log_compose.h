@@ -10,7 +10,7 @@
 namespace nespire {
 
 // One output pixel, as the reference PPU's framebuffer stores it: bits 0-5
-// colour index, 6-8 emphasis.
+// color index, 6-8 emphasis.
 uint16_t compose_pixel(const FrameLog& log, int x, int y);
 
 // The whole 256x240 frame into `out`.

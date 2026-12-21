@@ -32,6 +32,8 @@ public:
     // changing anything.
     bool ok() const { return ok_; }
     size_t size() const { return pos_; }
+    // Bytes left to load.
+    size_t remaining() const { return in_ && pos_ < in_size_ ? in_size_ - pos_ : 0; }
     void fail() { ok_ = false; }
 
     void bytes(void* p, size_t n) {

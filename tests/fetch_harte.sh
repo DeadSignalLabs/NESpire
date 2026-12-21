@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Downloads Tom Harte's nes6502 SingleStepTests (MIT licence, about 1.3 GB)
+# Downloads Tom Harte's nes6502 SingleStepTests (MIT license, about 1.3 GB)
 # into tests/data/nes6502/v1. Pass opcodes in hex to fetch only those,
 # e.g. `tests/fetch_harte.sh a9 69 6d`.
 set -euo pipefail

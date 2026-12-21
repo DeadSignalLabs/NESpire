@@ -50,10 +50,10 @@ public:
         return r;
     }
 
-    // 256x240 pixels: bits 0-5 colour index, bits 6-8 emphasis (R, G, B);
-    // or, with bit 15 set (VT03 COLCOMP mode), bits 0-11 a VT03 colour
+    // 256x240 pixels: bits 0-5 color index, bits 6-8 emphasis (R, G, B);
+    // or, with bit 15 set (VT03 COLCOMP mode), bits 0-11 a VT03 color
     // (vt03_palette() in core/palette.h).
-    static constexpr uint16_t kVtColour = 0x8000;
+    static constexpr uint16_t kVtColor = 0x8000;
     // Only complete when drawing was on for the whole frame (frame_drawn()).
     const uint16_t* framebuffer() const { return fb_.data(); }
 
@@ -69,7 +69,7 @@ public:
     // overflow flag, sprite 0 hit and the fetches mappers see stay as on
     // hardware, and the extra sprites' patterns are read without bus side
     // effects, so emulation state (and save states) are unaffected. Not on
-    // VT boards in their 16-colour or extended sprite modes.
+    // VT boards in their 16-color or extended sprite modes.
     void set_sprite_limit(bool on) { sprite_limit_ = on; }
     bool sprite_limit() const { return sprite_limit_; }
     // The last finished frame's log (finished when vblank starts).

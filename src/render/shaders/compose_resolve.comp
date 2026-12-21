@@ -3,10 +3,10 @@
 // then applies the drop shadow, with little state, so it doesn't spill
 // registers on a Raspberry Pi 5.
 //
-// Greyscale and emphasis tint texture layers (HD art, background images)
-// as Mesen does (HdNesPack::ProcessGrayscaleAndEmphasis): greyscale is the
+// Grayscale and emphasis tint texture layers (HD art, background images)
+// as Mesen does (HdNesPack::ProcessGrayscaleAndEmphasis): grayscale is the
 // average of R, G and B, then each emphasis bit scales its channel by 1.1
-// and the other two by 0.9. NES colours already have both from the lookup
+// and the other two by 0.9. NES colors already have both from the lookup
 // table. Mesen tints per scanline; this is per NES pixel.
 //
 // Drop shadows (src/hd/effect_manifest.h): the layers marked as casters at
@@ -58,7 +58,7 @@ void main() {
     const uint rec = (p.y * 256u + p.x) * kRecordWords;
     const uint head = lw[rec];
     const uint n = head & 0xFFu;
-    const bool grey = (head & 0x100u) != 0u;
+    const bool gray = (head & 0x100u) != 0u;
     const uint emphasis = (head >> 9) & 7u;
     vec3 tint = vec3(1.0);
     if ((emphasis & 1u) != 0u) tint *= vec3(1.1, 0.9, 0.9);
@@ -86,7 +86,7 @@ void main() {
             const vec4 t = texel(w0, w1, sx, sy);
             if (t.a == 0.0) continue;
             vec3 rgb = t.rgb;
-            if (grey) rgb = vec3((rgb.r + rgb.g + rgb.b) * (1.0 / 3.0));
+            if (gray) rgb = vec3((rgb.r + rgb.g + rgb.b) * (1.0 / 3.0));
             if (emphasis != 0u) rgb = min(rgb * tint, vec3(1.0));
             c[sx] = mix(c[sx], rgb, t.a);
             caster[sx] = casts;

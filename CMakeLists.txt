@@ -43,7 +43,7 @@ else()
 endif()
 
 # --- Renderers ----------------------------------------------------------------
-# Shaders are compiled to SPIR-V at build time, as C initialiser lists that
+# Shaders are compiled to SPIR-V at build time, as C initializer lists that
 # the renderer #includes. Without a compiler the build uses the copies
 # committed in src/render/shaders (tools/compile_shaders.sh regenerates them;
 # run it after changing a shader). Point NESPIRE_GLSLC at glslc or
@@ -98,10 +98,22 @@ if(MINGW)
   find_package(ZLIB REQUIRED)
   target_link_libraries(nespire_png INTERFACE ZLIB::ZLIB)
 endif()
-add_library(nespire_hd STATIC src/hd/hd_pack.cpp src/hd/effect_manifest.cpp)
+# HD pack audio decodes Ogg Vorbis with the vendored stb_vorbis (one C
+# file, built here with the options hd_audio.cpp declares it with).
+add_library(nespire_hd STATIC
+  src/hd/hd_pack.cpp
+  src/hd/hd_audio.cpp
+  src/hd/rom_patch.cpp
+  src/hd/effect_manifest.cpp
+  third_party/stb/stb_vorbis.c
+)
 target_link_libraries(nespire_hd PUBLIC nespire_core nespire_png)
+set_source_files_properties(third_party/stb/stb_vorbis.c PROPERTIES
+  COMPILE_DEFINITIONS "STB_VORBIS_NO_PUSHDATA_API;STB_VORBIS_NO_STDIO")
 if(NOT MSVC)
-  target_compile_options(nespire_hd PRIVATE -Wall -Wextra)
+  target_compile_options(nespire_hd PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
+  # Vendored: kept as fetched, so its warnings aren't ours to fix.
+  set_property(SOURCE third_party/stb/stb_vorbis.c APPEND PROPERTY COMPILE_OPTIONS -w)
 endif()
 
 # CPU compose of a frame log (tests) and the GPU compose pass.
@@ -190,6 +202,16 @@ if(NESPIRE_BUILD_TESTS)
     target_compile_options(hd_conditions_test PRIVATE -Wall -Wextra)
   endif()
   add_test(NAME hd_conditions_test COMMAND hd_conditions_test)
+
+  # HD pack audio, ROM patches (SHA-1, IPS) and their pack lines. Makes its
+  # Ogg files with oggenc; skips the playback checks without it.
+  add_executable(hd_audio_test tests/hd_audio_test.cpp)
+  target_link_libraries(hd_audio_test PRIVATE nespire_hd)
+  if(NOT MSVC)
+    target_compile_options(hd_audio_test PRIVATE -Wall -Wextra)
+  endif()
+  add_test(NAME hd_audio_test COMMAND hd_audio_test)
+  set_tests_properties(hd_audio_test PROPERTIES SKIP_RETURN_CODE 77)
 
   # Draws ROMs with the frame log (on the CPU and with the GPU compose pass)
   # and compares every frame with the reference PPU. Loads libvulkan at run

@@ -58,15 +58,15 @@ uint16_t compose_pixel(const FrameLog& log, int x, int y) {
     if ((addr & 0x13) == 0x10) addr &= 0x0F;
 
     const uint32_t* palette = &log.palettes[(h1 >> 16) * FrameLog::kPaletteWords];
-    uint32_t colour = (palette[addr >> 2] >> ((addr & 3) * 8)) & 0xFF;
+    uint32_t color = (palette[addr >> 2] >> ((addr & 3) * 8)) & 0xFF;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t e = log.events[first + i];
         if ((e & 0x1FF) > dot) break;
         if (((e >> 9) & 7) == FrameLog::kEventPalette && ((e >> 24) & 0x1F) == addr)
-            colour = (e >> 16) & 0x3F;
+            color = (e >> 16) & 0x3F;
     }
-    if (mask & 0x01) colour &= 0x30;
-    return uint16_t(colour | (mask & 0xE0) << 1);
+    if (mask & 0x01) color &= 0x30;
+    return uint16_t(color | (mask & 0xE0) << 1);
 }
 
 void compose_frame(const FrameLog& log, uint16_t* out) {

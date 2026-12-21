@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Downloads the test ROMs that tests/run_test_roms.sh runs, from
 # christopherpow/nes-test-roms (blargg's and others' NES test ROMs, each
-# folder with its own readme and licence terms), into
+# folder with its own readme and license terms), into
 # tests/data/nes-test-roms. Only the files listed in run_test_roms.sh.
 set -euo pipefail
 

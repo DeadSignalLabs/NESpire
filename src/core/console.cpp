@@ -115,7 +115,7 @@ void Console::run_dma(uint16_t cpu_addr) {
     dma_cycle(cpu_addr);   // the halt cycle
     while (dmc_dma_ || oam_dma_) {
         if (dmc_dma_ && !apu_.dmc_dma_request()) {
-            dmc_dma_ = dmc_dummy_ = false;   // cancelled by a $4015 write
+            dmc_dma_ = dmc_dummy_ = false;   // canceled by a $4015 write
             continue;
         }
         const bool get = (cycles_ & 1) == 0;
@@ -171,6 +171,7 @@ uint8_t Console::read(uint16_t addr) {
     } else if (addr == 0x4015) {
         // Internal to the 2A03: the external data bus (open bus) keeps its value.
         return apu_.read_status(open_bus_);
+    } else if (device_ && addr >= 0x4018 && addr < 0x6000 && device_->read(addr, v)) {
     } else if (addr < 0x4020) {
         v = open_bus_;
     } else {
@@ -185,6 +186,7 @@ void Console::write(uint16_t addr, uint8_t v) {
     open_bus_ = v;
     if (addr < 0x2000) {
         ram_[addr & 0x7FF] = v;
+    } else if (device_ && (addr < 0x4000 || (addr >= 0x4020 && addr < 0x6000)) && device_->write(addr, v)) {
     } else if (addr < 0x4000) {
         if (!vt_ || (addr & 0x18) == 0) {
             ppu_.write_register(addr, v);
@@ -218,6 +220,22 @@ void Console::serialize(State& s) {
     mapper_->serialize(s);
     s(ram_)(open_bus_)(buttons_)(shift_)(strobe_)(pad_read_)(pad_pending_);
     s(dma_halt_)(dmc_dummy_)(dmc_dma_)(oam_dma_)(oam_count_)(oam_value_)(dma_page_)(cycles_);
+    if (!device_) return;
+    // Last and tagged, so states without it still load (the device then
+    // starts over) and states with it load into a console without one
+    // (frontends may pass padded buffers, so trailing bytes are ignored).
+    uint32_t tag = kDeviceTag;
+    if (s.loading()) {
+        if (s.remaining() >= sizeof tag) s(tag);
+        else tag = 0;
+        if (tag != kDeviceTag) {
+            device_->clear();
+            return;
+        }
+    } else {
+        s(tag);
+    }
+    device_->serialize(s);
 }
 
 std::vector<uint8_t> Console::save_state() {

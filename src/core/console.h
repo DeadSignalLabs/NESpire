@@ -31,9 +31,26 @@ enum Button : uint8_t {
 
 // Which hardware runs the cartridge: Nintendo's, or a NES-on-a-chip
 // famiclone (NOAC). On a NOAC the pulse channels' 25% and 50% duty
-// settings are swapped; its colours are the frontend's palette choice.
-// VT02/VT03 behaviour comes from the cartridge's console type instead.
+// settings are swapped; its colors are the frontend's palette choice.
+// VT02/VT03 behavior comes from the cartridge's console type instead.
 enum class ConsoleModel : uint8_t { Nes, Noac };
+
+// A device the frontend puts on the CPU bus, outside the console and the
+// cartridge: HD pack audio (hd/hd_audio.h). It answers first at the
+// addresses it claims among $2000-$3FFF (writes) and $4018-$5FFF (reads;
+// writes from $4020), so PRG fetches never reach it, and its state is part
+// of save states.
+class BusDevice {
+public:
+    virtual ~BusDevice() = default;
+    // Each returns false if the device doesn't answer at `addr`.
+    virtual bool read(uint16_t addr, uint8_t& v) = 0;
+    virtual bool write(uint16_t addr, uint8_t v) = 0;
+    // A fixed size for the game, as the console's own state.
+    virtual void serialize(State& s) = 0;
+    // A state saved without the device was loaded.
+    virtual void clear() = 0;
+};
 
 class Console {
 public:
@@ -53,6 +70,9 @@ public:
     void run_frame();
 
     void set_buttons(int port, uint8_t buttons) { buttons_[port & 1] = buttons; }
+
+    // Attach after load(); null detaches. Not owned.
+    void set_bus_device(BusDevice* device) { device_ = device; }
 
     const Ppu& ppu() const { return ppu_; }
     // Appends the audio made since the last call (mono, int16, 44100 Hz).
@@ -104,8 +124,10 @@ private:
     void clock_pads(uint16_t addr);
     void serialize(State& s);
     uint32_t state_tag_ = 0;   // identifies the board a state belongs to
+    static constexpr uint32_t kDeviceTag = 0x56444E53;   // "SNDV": a bus device's state follows
     bool vt_ = false;          // VT02/VT03 register map at $2000-$3FFF
     bool board_audio_ = false; // mapper_->has_audio()
+    BusDevice* device_ = nullptr;
 
     // DMA unit (OAM and DMC). It can only halt the CPU on a read cycle.
     bool dma_halt_ = false;     // a halt cycle is still needed

@@ -92,15 +92,15 @@ void main() {
         if ((addr & 0x13u) == 0x10u) addr &= 0x0Fu;
 
         const uint pal = pc.palettes + (h1 >> 16) * kPaletteWords;
-        uint colour = (w[pal + (addr >> 2)] >> ((addr & 3u) * 8u)) & 0xFFu;
+        uint color = (w[pal + (addr >> 2)] >> ((addr & 3u) * 8u)) & 0xFFu;
         for (uint i = 0u; i < count; ++i) {
             const uint e = w[first + i];
             if ((e & 0x1FFu) > dot) break;
             if (((e >> 9) & 7u) == kEventPalette && ((e >> 24) & 0x1Fu) == addr)
-                colour = (e >> 16) & 0x3Fu;
+                color = (e >> 16) & 0x3Fu;
         }
-        if ((mask & 0x01u) != 0u) colour &= 0x30u;   // greyscale
-        value = colour | ((mask & 0xE0u) << 1);
+        if ((mask & 0x01u) != 0u) color &= 0x30u;   // grayscale
+        value = color | ((mask & 0xE0u) << 1);
     }
     imageStore(out_image, ivec2(p), unpackUnorm4x8(w[pc.lut + value]));
 }

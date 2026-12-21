@@ -13,7 +13,7 @@ decided yet. Built so far: CPU, bus, timing/reference PPU, NROM, MMC1, UxROM, CN
 and OneBus (VT02/VT03, drawn by the reference PPU only),
 the frame log and the GPU compose pass (pass 1 below), which matches the
 reference PPU pixel for pixel. Passes 2-4 (rules, HD tiles, effects) and
-the G-buffer metadata are not built yet: compose writes colour only.
+the G-buffer metadata are not built yet: compose writes color only.
 
 ## Goals, in priority order
 
@@ -48,7 +48,7 @@ Non-goals for now: netplay, NSF playback, Famicom Disk System, VS System.
                   │ end of frame: upload log, VRAM, OAM, palette, CHR pages
                   ▼
             ┌──────────────── GPU (Vulkan, via libretro hw render) ─────────────────┐
-            │  1. Compose pass  → G-buffer (colour + per-pixel metadata)            │
+            │  1. Compose pass  → G-buffer (color + per-pixel metadata)            │
             │  2. Rule pass     → HD tile substitution                              │
             │  3. Effect passes → user shaders (shadows, lighting, …)               │
             │  4. Resolve       → output image at internal resolution               │
@@ -65,7 +65,7 @@ PPU is written once.
 ### CPU core
 
 The 2A03 is a 6502 with decimal mode disabled. We use floooh's `m6502.h`
-(zlib licence, vendored in `third_party/chips/`) with `bcd_disabled = true`.
+(zlib license, vendored in `third_party/chips/`) with `bcd_disabled = true`.
 It is cycle-stepped with a pin-mask interface: each `m6502_tick()` is one
 CPU cycle and exposes one bus access. That gives us dummy reads and writes
 for free, which `$2007`, `$4016` and several mappers depend on.
@@ -139,7 +139,7 @@ that affects pixels, with timing.
   rendering is on (rare, and usually a game bug), the change is logged as
   an event instead.
 
-The pixel colour of dot *d* on line *y* is then a pure function of the
+The pixel color of dot *d* on line *y* is then a pure function of the
 line record plus the events before *d*. That is what lets the GPU draw
 pixels in parallel.
 
@@ -164,7 +164,7 @@ buffer; `src/core/frame_log.h` has the exact layout, and
 - **Events**, one word each: dot (9 bits), kind (3 bits), value (16 bits);
   the line is implied by the line record's event range. Kinds: `$2001`
   writes, fine X writes (`$2005`), palette writes (folded address and
-  colour), and `v` changes. `v` only shows while rendering is off (the PPU
+  color), and `v` changes. `v` only shows while rendering is off (the PPU
   then outputs the palette entry `v` points at), so a `v` change is logged
   only then, and only when it changes which entry that is. 4096 events per
   frame at most; nametable uploads with rendering off log none.
@@ -223,8 +223,8 @@ which OAM DMA cycles can stand in for; and every waiting cycle repeats the
 CPU's halted read. A "reload" fetch (the buffer emptied) halts on a put
 cycle and takes 4 cycles, a "load" fetch (started by `$4015`) halts on a
 get cycle 3-4 cycles after the write and takes 3. Joypads shift once per
-run of back-to-back reads (NES-001 behaviour), so a DMC fetch during a
-`$4016` read loses one bit, as on hardware. Not modelled: the aborted and
+run of back-to-back reads (NES-001 behavior), so a DMC fetch during a
+`$4016` read loses one bit, as on hardware. Not modeled: the aborted and
 unexpected DMC DMAs around an implicit stop, and the bus conflicts when
 the DMA and CPU addresses share their low 5 bits (`$4015`-`$4017`).
 
@@ -314,7 +314,7 @@ quads:
    drawn there, bottom to top, as Mesen layers an HD pack (backdrop,
    background image layer 0, behind-background sprites, layer 1, the
    background tile, layer 2, front sprites, layer 3), and writes a short
-   list: solid NES colours, or places in the pack's texture. An NES pixel
+   list: solid NES colors, or places in the pack's texture. An NES pixel
    is opaque, so the list restarts at one.
 2. `compose_resolve.comp`, one invocation per NES pixel and output row,
    builds the `scale` output pixels of that row from the list: one
@@ -325,7 +325,7 @@ quads:
 Priority, clipping and the mask bits stay per NES pixel. The art and the
 background images are one RGBA8 texture array (`HdPack::texture`),
 uploaded in the first frame's command buffer; the scale is a
-specialisation constant so the resolve loops unroll.
+specialization constant so the resolve loops unroll.
 
 Why this shape, from measurements on the Raspberry Pi 5 (v3dv): a single
 shader holding every layer through the per-output-pixel loop spilled
@@ -339,7 +339,7 @@ tiles) and drop shadows 0.24 / 12.8 ms; Donkey Kong with a 4× pack and a
 full-screen background 0.44 / 29-33 ms at 4×, 13.6 ms drawn at 2×. Tile
 matching on the CPU adds 0.55-0.66 ms on the Pi. So the core option
 **HD pack scale limit** defaults to 2× on ARM ("auto"): a larger pack's
-art is averaged down at load time (colour weighted by alpha) and drawn
+art is averaged down at load time (color weighted by alpha) and drawn
 at 2×. Elsewhere it draws at the pack's own scale.
 
 The presenter (`src/render/vulkan_presenter.cpp`) records compose into the
@@ -350,14 +350,14 @@ uses the reference PPU.
 
 ### G-buffer
 
-The compose pass writes colour plus metadata for each pixel. That
+The compose pass writes color plus metadata for each pixel. That
 metadata is what every later stage keys on.
 
 | Field | Bits | Meaning |
 | --- | --- | --- |
 | `layer` | 3 | backdrop, background, sprite in front of BG, sprite behind BG, and so on |
-| `palette_index` | 6 | the 6-bit NES colour before emphasis |
-| `emphasis` | 3 | `$2001` colour emphasis bits |
+| `palette_index` | 6 | the 6-bit NES color before emphasis |
+| `emphasis` | 3 | `$2001` color emphasis bits |
 | `tile_id` | 24 | interned id of the tile's 16-byte pattern (see below) |
 | `tile_xy` | 6 | pixel position inside the 8×8 tile (needed to sample HD art) |
 | `sprite_index` | 6 | OAM slot, or 63 for none |
@@ -383,8 +383,8 @@ the mapper's banking), and that is the tile's identity:
 - **CHR RAM:** the contents change, so the tile is its 16 bytes, hashed
   (FNV-1a, 64 bits). Mesen's CHR RAM packs list the bytes in hex.
 
-Plus the palette it was drawn with, as Mesen keys it: four bytes, colour
-0 first. For background tiles colour 0 is the backdrop; for sprites it is
+Plus the palette it was drawn with, as Mesen keys it: four bytes, color
+0 first. For background tiles color 0 is the backdrop; for sprites it is
 written FF. Tile numbers are hex in pack format 104 and later, decimal
 before.
 
@@ -410,11 +410,26 @@ sppalette0-3 (version 107), which need no `<condition>` line; `!` negates,
 `&` joins. Conditions are tested on hand-made frame logs by
 `hd_conditions_test`. `<background>` lines are picked each frame as Mesen does: for
 each priority 0-39 the first in file order whose conditions hold, so up
-to ten per layer, drawn in priority order. Greyscale and emphasis tint
+to ten per layer, drawn in priority order. Grayscale and emphasis tint
 HD art and background images with Mesen's formula (RGB average; ×1.1 on
-the emphasised channel, ×0.9 on the others), per NES pixel where Mesen
-does it per line; NES colours get them from the lookup table as before. A frame is at most 9,840 lookups and the matcher allocates
+the emphasized channel, ×0.9 on the others), per NES pixel where Mesen
+does it per line; NES colors get them from the lookup table as before. A frame is at most 9,840 lookups and the matcher allocates
 nothing per frame.
+
+**Done (2026-12-19): HD pack audio** (`src/hd/hd_audio.h`). A pack's
+`<bgm>`/`<sfx>` Ogg Vorbis files (decoded by the vendored stb_vorbis, as
+Mesen does) play when the game writes Mesen's registers at $4100-$4106.
+The device is a `BusDevice` the frontend attaches to the console's CPU
+bus; the core knows only that interface. Its status register is visible
+to the game, so playback runs on emulated time (mixed once per frame for
+the APU's sample count) and its whole state, positions to the sample and
+effects in flight, is in save states, at a fixed size (at most 16
+effects). The device's block is tagged and last, so states saved without
+a pack load with one (the device starts over) and the other way round.
+Status bit 2 (error) follows Mesen's documentation rather than its code,
+which sets it after a successful music start. A pack's IPS patch, which
+makes the game write those registers, is applied before the ROM is parsed
+(`src/hd/rom_patch.h`).
 
 **Decided (2026-11-29): no G-buffer yet.** HD packs need only the tile
 references above, and the first effect (drop shadows) needs only a caster
@@ -523,7 +538,7 @@ entirely.
   the log with the CPU compose (`src/render/log_compose.cpp`, the shader's
   rules in C++) and with the GPU compose pass, reads the GPU result back,
   and compares both with the reference frame as 9-bit values (an identity
-  lookup table makes the GPU write the value, not a colour). It also
+  lookup table makes the GPU write the value, not a color). It also
   checks the two consoles stay in step to the CPU cycle. In a frontend,
   the core option "Check GPU frames against the reference PPU" (or
   `NESPIRE_GPU_CHECK=1`) does the same comparison on the presented RGBA
@@ -541,21 +556,23 @@ entirely.
 docs/            design documents (this file)
 src/core/        CPU glue, bus, timing PPU, APU, mappers, cartridge loading
 src/render/      Vulkan presenter, GPU compose pass, CPU compose (tests), shaders
-src/hd/          HD packs (Mesen hires.txt loader, per-frame tile matcher), effect manifests
+src/hd/          HD packs (Mesen hires.txt loader, per-frame tile matcher, HD audio,
+                 ROM patches), effect manifests
 manifests/       effect manifests for some games
 src/libretro/    libretro entry points
 tests/           CPU test harness, test ROM runner, GPU-vs-reference comparison,
                  HD pack maker and checker
 tools/           shader regeneration
-third_party/     vendored code, each with its licence
+third_party/     vendored code, each with its license
 ```
 
 ## Open questions
 
 - G-buffer packing (with the first effect that needs per-pixel metadata).
 - Rule files: effect manifests are our own TOML; HD packs are Mesen's
-  `hires.txt`, read directly with its conditions and backgrounds. Not yet:
-  sound tags, `<options>`, `<patch>`, `<supportedRom>`, `<overscan>`,
+  `hires.txt`, read directly with its conditions, backgrounds, sound tags,
+  `<patch>` (IPS only) and `<options>alternateRegisterRange`. Not yet:
+  BPS/UPS patches, other `<options>`, `<supportedRom>`, `<overscan>`,
   Mesen2's background blend modes (add, subtract) and its later tags.
   Mesen2's conditions are all read.
 - Effect shader language and how user shaders are sandboxed against bad

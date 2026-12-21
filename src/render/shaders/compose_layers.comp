@@ -17,17 +17,17 @@
 // at this pixel, as on the NES. An NES pixel (no HD art) is opaque, so the
 // list restarts at it. HD art (src/hd/hd_pack.h) and background images
 // are partly transparent, decided per output pixel by the art's alpha.
-// Greyscale and emphasis ($2001) reach NES colours through the lookup
+// Grayscale and emphasis ($2001) reach NES colors through the lookup
 // table; for HD art and background images the record carries the bits and
 // compose_resolve.comp tints the texels as Mesen does.
 //
 // Each layer is two words:
-//   word 0  bit 0 texture (else a solid NES colour), bit 1 casts a drop
+//   word 0  bit 0 texture (else a solid NES color), bit 1 casts a drop
 //           shadow, bit 2 flip x, bit 3 flip y within the NES pixel,
 //           bits 8-15 brightness (128 = as drawn)
 //   word 1  solid: RGBA8 (R in the low byte); texture: where output
 //           sub-pixel (0, 0) is in hd_tex: x | y << 12 | layer << 24
-// A record is a count (bits 0-7; bit 8 greyscale, bits 9-11 emphasis red,
+// A record is a count (bits 0-7; bit 8 grayscale, bits 9-11 emphasis red,
 // green, blue), the backdrop RGBA, then up to kMaxLayers layers.
 #version 450
 
@@ -76,14 +76,14 @@ uint g_rec, g_n;
 
 uint value_for(uint addr) {
     if ((addr & 0x13u) == 0x10u) addr &= 0x0Fu;
-    uint colour = (w[g_pal + (addr >> 2)] >> ((addr & 3u) * 8u)) & 0xFFu;
+    uint color = (w[g_pal + (addr >> 2)] >> ((addr & 3u) * 8u)) & 0xFFu;
     for (uint i = 0u; i < g_count; ++i) {
         const uint e = w[g_first + i];
         if ((e & 0x1FFu) > g_dot) break;
-        if (((e >> 9) & 7u) == kEventPalette && ((e >> 24) & 0x1Fu) == addr) colour = (e >> 16) & 0x3Fu;
+        if (((e >> 9) & 7u) == kEventPalette && ((e >> 24) & 0x1Fu) == addr) color = (e >> 16) & 0x3Fu;
     }
-    if ((g_mask & 0x01u) != 0u) colour &= 0x30u;   // greyscale
-    return colour | ((g_mask & 0xE0u) << 1);
+    if ((g_mask & 0x01u) != 0u) color &= 0x30u;   // grayscale
+    return color | ((g_mask & 0xE0u) << 1);
 }
 
 uint rgba_word(uint value) { return w[pc.lut + value]; }

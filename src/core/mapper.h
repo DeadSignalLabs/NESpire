@@ -85,7 +85,7 @@ public:
     }
     // A VT PPU's pattern fetch ($0000-$1FFF), which the chip addresses by
     // its video modes: `sprite` says which unit fetches, `high` asks for
-    // planes 2-3 of a 16-colour row, `ext` holds the extra address bits the
+    // planes 2-3 of a 16-color row, `ext` holds the extra address bits the
     // extended modes use (background: the attribute's palette; sprites: OAM
     // attribute bits 2-4). The PPU has already put `addr` on the bus.
     // The base class gives what a cartridge slot sees (mapper.cpp).

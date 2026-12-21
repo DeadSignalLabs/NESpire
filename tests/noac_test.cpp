@@ -59,15 +59,15 @@ void test_pal() {
     std::array<Rgb, 64> pal{};
     std::string error;
     check(parse_pal(data.data(), data.size(), pal, error), "a 192-byte .pal parses");
-    check(pal[0].r == 0 && pal[0].g == 1 && pal[0].b == 2, "colour 0 is the first triple");
-    check(pal[63].r == 189 && pal[63].g == 190 && pal[63].b == 191, "colour 63 is the last triple");
+    check(pal[0].r == 0 && pal[0].g == 1 && pal[0].b == 2, "color 0 is the first triple");
+    check(pal[63].r == 189 && pal[63].g == 190 && pal[63].b == 191, "color 63 is the last triple");
 
-    data.resize(1536);   // 512 colours, with emphasis
+    data.resize(1536);   // 512 colors, with emphasis
     data[0] = 7;
     check(parse_pal(data.data(), data.size(), pal, error) && pal[0].r == 7, "a 1536-byte .pal parses");
 
     check(!parse_pal(data.data(), 191, pal, error) && !error.empty(), "a short .pal is refused");
-    check(!parse_pal(data.data(), 193, pal, error), "a .pal of part of a colour is refused");
+    check(!parse_pal(data.data(), 193, pal, error), "a .pal of part of a color is refused");
 }
 
 }  // namespace

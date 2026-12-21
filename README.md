@@ -9,7 +9,8 @@ the APU (all five channels, 44100 Hz). With a Vulkan frontend, frames are
 drawn on the GPU by a compute shader from a log the PPU records, matching
 the cycle-accurate reference PPU pixel for pixel; without one, the
 reference PPU draws them on the CPU. HD packs in Mesen's format load (tile
-replacement, Mesen's conditions and background images), and shader effects come next.
+replacement, Mesen's conditions, background images, music and sound effects,
+and the ROM patches that go with them), and shader effects come next.
 
 Core options: **Renderer** (GPU, or Reference (CPU)) and **Check GPU
 frames against the reference PPU** (debugging: draws both, logs any
@@ -33,7 +34,7 @@ is drawn: the sprite overflow flag, sprite 0 hit and the pattern fetches
 mappers see stay as on hardware, so games run the same and save states
 are unaffected. Games that rely on the limit to hide sprites (behind a
 wall of 8 blank sprites, for example) show them. It takes effect at once.
-Not available in VT02/VT03 16-colour or extended sprite modes.
+Not available in VT02/VT03 16-color or extended sprite modes.
 
 HD packs: put a Mesen-format pack (`hires.txt` and its PNG images) in
 `<frontend system folder>/HdPacks/<ROM file name without .nes>/`, or point
@@ -48,6 +49,15 @@ ARM unless the core option **HD pack scale limit** (or
 **HD packs** (or `NESPIRE_HD=0`) turns them off. These apply when a game is
 loaded, and need the Vulkan renderer. While playing, player 1's L button
 shows the original art and R the pack's again.
+
+HD pack audio: `<bgm>` and `<sfx>` lines play Ogg Vorbis music and sound
+effects when the game writes Mesen's HD audio registers ($4100-$4106),
+mixed in stereo over the APU (src/hd/hd_audio.h). Games need patching to
+write them, so a pack's IPS patch is applied to the ROM as it loads: the
+`<patch>file.ips,SHA-1` line whose SHA-1 matches the whole ROM file, as in
+Mesen, or, if hires.txt has no `<patch>` lines, the one `.ips` file in the
+pack's folder (src/hd/rom_patch.h). Without Vulkan the pack's audio and
+patch are still used. The **HD packs** option turns these off too.
 
 Turbo: X presses A and Y presses B 15 times a second, on both pads.
 
@@ -121,3 +131,8 @@ match exactly (`--png` saves the last frame, `--time-only` times compose,
 build/hd_pack_test make game.nes /tmp/pack --scale 4 --style nearest
 build/hd_pack_test check game.nes /tmp/pack --frames 1800
 ```
+
+## License
+
+MIT; see `LICENSE`. Vendored code in `third_party/` keeps its own license
+(zlib, MIT, or public domain); see `third_party/README.md`.

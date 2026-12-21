@@ -31,7 +31,7 @@
 // switched on emphasis.
 //
 // A cartridge slot on a VT console (MMC3, NES 2.0 console type VT03): the
-// $2010 registers held by the board, and 16-colour tiles of 32 bytes with
+// $2010 registers held by the board, and 16-color tiles of 32 bytes with
 // tile number bit 7 lost, through the MMC3's CHR banks.
 #include <algorithm>
 #include <cmath>
@@ -328,14 +328,14 @@ void onebus() {
     CHECK(!create_mapper(cart, error));
 }
 
-// VT pattern addressing ($2010): 16-colour rows take 32 bytes, extended
+// VT pattern addressing ($2010): 16-color rows take 32 bytes, extended
 // sprites put OAM attribute bits into the address.
 void onebus_video_modes() {
     auto m = make_onebus();
     if (!m) return;
     m->vt_write(0x2012, 4);                                // 1 KB at $1000: page 4
     CHECK(m->vt_pattern_read(0x1200, false, false, 0) == 4);
-    m->vt_write(0x2010, 0x02);                             // 16-colour background
+    m->vt_write(0x2010, 0x02);                             // 16-color background
     CHECK(m->vt_pattern_read(0x1200, false, false, 0) == 9);   // $1200 -> $2400
     CHECK(m->vt_pattern_read(0x1200, false, true, 0) == 9);    // planes 2-3: $2410
     CHECK(m->vt_pattern_read(0x1200, true, false, 0) == 4);    // sprites unaffected
@@ -406,9 +406,9 @@ void vt_slot() {
     auto m = make_slot_mmc3(true);
     if (!m) return;
     CHECK(m->has_vt_registers());
-    // 4-colour: as on an NES. Tile $12 row 3 is $0123.
+    // 4-color: as on an NES. Tile $12 row 3 is $0123.
     CHECK(m->vt_pattern_read(0x0123, false, false, 0) == 0x12);
-    m->vt_write(0x2010, 0x82);                             // COLCOMP, 16-colour background
+    m->vt_write(0x2010, 0x82);                             // COLCOMP, 16-color background
     CHECK(m->vt_read(0x2010, 0) == 0x82);
     CHECK(m->vt_pattern_read(0x0123, false, false, 0) == 0x24);    // $0243
     CHECK(m->vt_pattern_read(0x0123, false, true, 0) == 0x25);     // planes 2-3: $0253
@@ -416,7 +416,7 @@ void vt_slot() {
     CHECK(m->vt_pattern_read(0x0923, false, false, 0) == 0xA4);    // tile $92: $0A43
     CHECK(m->vt_pattern_read(0x1123, false, false, 0) == 0xA4);    // $1243: the table bit stays
     CHECK(m->vt_pattern_read(0x0123, true, false, 0) == 0x12);     // sprites unaffected
-    m->vt_write(0x2010, 0x84);                             // 16-colour sprites
+    m->vt_write(0x2010, 0x84);                             // 16-color sprites
     CHECK(m->vt_pattern_read(0x1123, true, true, 0) == 0xA5);      // $1253
     CHECK(m->vt_pattern_read(0x0123, false, false, 0) == 0x12);    // background unaffected
     // Through the MMC3's banks: R0 = page 2 puts $0800-$0FFF of CHR at $0000.

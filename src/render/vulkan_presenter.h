@@ -36,7 +36,7 @@ public:
     // True if the compose pass could be set up (present_log() works).
     bool gpu_ready() const { return compose_.ready(); }
 
-    // 9-bit pixel value (colour index | emphasis << 6) -> RGBA word, for
+    // 9-bit pixel value (color index | emphasis << 6) -> RGBA word, for
     // the compose pass.
     void set_lut(const uint32_t* lut512) { compose_.set_lut(lut512); }
 

@@ -63,7 +63,7 @@ struct FrameLog {
     enum EventKind : uint32_t {
         kEventMask = 0,      // value: $2001
         kEventFineX = 1,     // value: fine x
-        kEventPalette = 2,   // value: palette address (folded) << 8 | colour
+        kEventPalette = 2,   // value: palette address (folded) << 8 | color
         kEventV = 3,         // value: v (only matters while rendering is off)
     };
 

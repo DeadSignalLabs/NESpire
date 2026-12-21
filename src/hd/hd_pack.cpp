@@ -94,7 +94,7 @@ bool load_png(const std::string& path, Image& img) {
 }
 
 // Shrinks an image by `f` in each direction, averaging f x f boxes with
-// colour weighted by alpha (so transparent pixels don't darken edges).
+// color weighted by alpha (so transparent pixels don't darken edges).
 void shrink(Image& img, uint32_t f) {
     if (f <= 1) return;
     const uint32_t w = img.width / f, h = img.height / f;
@@ -140,7 +140,7 @@ const HdPack::Bucket* HdPack::bucket(uint64_t key, uint32_t palette) const {
     return it == buckets_.end() ? nullptr : &it->second;
 }
 
-bool HdPack::load(const std::string& path, std::string& error, int max_scale) {
+bool HdPack::load(const std::string& path, std::string& error, int max_scale, bool audio_only) {
     std::string file = path;
     if (is_dir(path)) file = path + "/hires.txt";
     const size_t slash = file.find_last_of('/');
@@ -256,8 +256,41 @@ bool HdPack::load(const std::string& path, std::string& error, int max_scale) {
         const std::string value = trim(line.substr(close + 1));
         const auto f = split(value, ',');
 
+        const bool sound = tag == "bgm" || tag == "sfx";
+        if (audio_only && !sound && tag != "ver" && tag != "options") continue;
+
         if (tag == "ver") {
             version_ = std::atoi(value.c_str());
+        } else if (sound) {
+            const bool bgm = tag == "bgm";
+            // Mesen2 refuses extra fields from version 109; before that it
+            // ignores them (the Castlevania pack has `<bgm>0,29,f.ogg,255,1`).
+            const size_t max_fields = version_ < 109 ? f.size() : bgm ? 4 : 3;
+            long album, track, loop = 0;
+            if (f.size() < 3 || f.size() > max_fields || !parse_number(f[0], 10, album) ||
+                !parse_number(f[1], 10, track) || album < 0 || album > 255 || track < 0 || track > 255 ||
+                (bgm && f.size() >= 4 && (!parse_number(f[3], 10, loop) || loop < 0 || uint64_t(loop) > 0xFFFFFFFFull))) {
+                ++stats_.bad_lines;
+                continue;
+            }
+            AudioTrack t;
+            t.path = folder_ + "/" + f[2];
+            t.loop = uint32_t(loop);
+            struct stat st;
+            if (stat(t.path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+                stats_.missing_audio.push_back(f[2]);
+                continue;
+            }
+            (bgm ? bgm_ : sfx_)[uint16_t(album * 256 + track)] = std::move(t);
+        } else if (tag == "options") {
+            bool used = false;
+            for (const std::string& option : f) {
+                if (option == "alternateRegisterRange") {
+                    alternate_registers_ = true;
+                    used = true;
+                }
+            }
+            if (!used) ++stats_.skipped;
         } else if (tag == "scale") {
             scale_ = std::atoi(value.c_str());
         } else if (tag == "img") {
@@ -384,8 +417,15 @@ bool HdPack::load(const std::string& path, std::string& error, int max_scale) {
             bgs.push_back(bg);
             ++stats_.backgrounds;
         } else {
-            ++stats_.skipped;   // <supportedRom>, <options>, sound, ...
+            ++stats_.skipped;   // <supportedRom>, <patch>, ...
         }
+    }
+    stats_.bgm = int(bgm_.size());
+    stats_.sfx = int(sfx_.size());
+    if (audio_only) {
+        if (has_audio()) return true;
+        error = "no usable <bgm> or <sfx> lines in " + file;
+        return false;
     }
 
     if (scale_ < 1 || scale_ > 8) {
@@ -444,8 +484,8 @@ bool HdPack::load(const std::string& path, std::string& error, int max_scale) {
         ++stats_.tiles;
         if (t.uses) ++stats_.conditional;
     }
-    if (entries_.empty() && bgs.empty()) {
-        error = "no usable <tile> or <background> lines in " + file;
+    if (entries_.empty() && bgs.empty() && !has_audio()) {
+        error = "no usable <tile>, <background>, <bgm> or <sfx> lines in " + file;
         return false;
     }
 

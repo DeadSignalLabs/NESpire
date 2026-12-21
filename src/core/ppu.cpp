@@ -107,12 +107,12 @@ uint8_t& Ppu::palette_entry(uint16_t addr) { return palette_[fold_palette(addr)]
 // --- VT02/VT03 ---------------------------------------------------------------
 //
 // As MAME's ppu2c0x_vt.cpp. $2010 (kept by the board) picks the modes: bit
-// 1/2 16-colour background/sprites (two more bitplanes, fetched from the
+// 1/2 16-color background/sprites (two more bitplanes, fetched from the
 // tile's second 16 bytes), bit 0 those sprite planes as 8 more pixels of
-// width instead of 2 more bits of colour, bit 4 extended background (the attribute picks
-// graphics, not a palette), bit 7 COLCOMP (12-bit colours). Palette RAM
+// width instead of 2 more bits of color, bit 4 extended background (the attribute picks
+// graphics, not a palette), bit 7 COLCOMP (12-bit colors). Palette RAM
 // grows to $3F00-$3FFF: pens are 7 bits (bits 0-1 and 5-6 the pixel's
-// planes, 2-3 the palette, 4 sprites), and in COLCOMP mode pen p's colour
+// planes, 2-3 the palette, 4 sprites), and in COLCOMP mode pen p's color
 // is $3F00+p (low 6 bits) and $3F80+p (high 6 bits).
 
 uint8_t Ppu::vt_modes() const { return vt_ ? mapper_->vt_read(0x2010, 0) : 0; }
@@ -130,14 +130,14 @@ uint8_t Ppu::vt_pen_byte(unsigned i) {
 
 uint16_t Ppu::output(uint8_t pen) {
     if (vt_ && (vt_modes() & 0x80)) {
-        // Greyscale and emphasis: unknown in this mode, MAME leaves them out.
+        // Grayscale and emphasis: unknown in this mode, MAME leaves them out.
         const unsigned c = (vt_pen_byte(pen & 0x7Fu) & 0x3Fu) |
                            (vt_pen_byte((pen & 0x7Fu) + 0x80u) & 0x3Fu) << 6;
-        return uint16_t(kVtColour | c);
+        return uint16_t(kVtColor | c);
     }
-    uint8_t colour = vt_pen_byte(pen) & 0x3F;
-    if (mask_ & 0x01) colour &= 0x30;   // greyscale
-    return uint16_t(colour | ((mask_ & 0xE0) << 1));
+    uint8_t color = vt_pen_byte(pen) & 0x3F;
+    if (mask_ & 0x01) color &= 0x30;   // grayscale
+    return uint16_t(color | ((mask_ & 0xE0) << 1));
 }
 
 uint8_t Ppu::bus_read(uint16_t addr) {
@@ -533,9 +533,9 @@ void Ppu::fetch_extra_sprites() {
 // --- Output --------------------------------------------------------------------
 
 // The pixel of current-line sprite `i` at column `off`, 0 if transparent or
-// outside the sprite. In VT 16-colour mode ($2010 bit 2) the two extra
+// outside the sprite. In VT 16-color mode ($2010 bit 2) the two extra
 // planes are either two more bits a pixel or, with bit 0 set too, the right
-// half of a 16-pixel-wide 4-colour sprite. Horizontal flip mirrors all 16.
+// half of a 16-pixel-wide 4-color sprite. Horizontal flip mirrors all 16.
 uint8_t Ppu::sprite_pixel(int i, int off, uint8_t modes) const {
     const bool extra = modes & 0x04;
     const bool wide = (modes & 0x05) == 0x05;
@@ -590,7 +590,7 @@ void Ppu::draw_pixel() {
             }
         }
         // Pens: sprite 0x10 + palette * 4 + pixel; background palette * 4 +
-        // pixel, except a 16-colour extended background (VT), whose
+        // pixel, except a 16-color extended background (VT), whose
         // attribute chose graphics instead.
         if (sp && (!bg || !sp_behind)) pen = uint8_t(0x10 + (sp_pal << 2) + sp);
         else if (bg) pen = (modes & 0x12) == 0x12 ? bg : uint8_t((bg_pal << 2) + bg);

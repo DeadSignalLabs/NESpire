@@ -10,9 +10,9 @@
 // PPU drawing every pixel, one with drawing off and the frame log on (the
 // GPU renderer's mode). Every frame, the log is drawn by the CPU compose
 // (render/log_compose) and by the GPU compose pass, and both are compared
-// pixel for pixel with the reference frame, as 9-bit values (colour index
+// pixel for pixel with the reference frame, as 9-bit values (color index
 // and emphasis): the GPU writes the value itself into the image through an
-// identity lookup table, so colour conversion cannot hide a difference.
+// identity lookup table, so color conversion cannot hide a difference.
 // The two consoles must also stay in step cycle for cycle, which checks
 // that turning drawing off changes no timing (sprite 0 hit).
 //

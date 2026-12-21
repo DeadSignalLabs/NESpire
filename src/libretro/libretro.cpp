@@ -4,11 +4,13 @@
 // from the PPU's frame log when the frontend gives a Vulkan context (or by
 // the reference PPU, per the Renderer option), as an XRGB8888 software
 // frame from the reference PPU otherwise. Sound is the APU's
-// mono output, duplicated to both channels.
+// mono output, duplicated to both channels, plus an HD pack's music and
+// sound effects (src/hd/hd_audio.h) in stereo.
 //
 // HD packs (Mesen's format, src/hd/hd_pack.h) are looked for at load time
 // in <system>/HdPacks/<ROM name>/, or at NESPIRE_HD_PACK. With one, the
-// output is the pack's scale times 256x240. Effect manifests (drop shadows,
+// output is the pack's scale times 256x240. Without Vulkan only the pack's
+// audio is used. Effect manifests (drop shadows,
 // src/hd/effect_manifest.h) are looked for in <system>/NESpire/<ROM
 // name>.toml, or at NESPIRE_MANIFEST.
 #include <array>
@@ -25,7 +27,9 @@
 #include "core/console.h"
 #include "core/palette.h"
 #include "hd/effect_manifest.h"
+#include "hd/hd_audio.h"
 #include "hd/hd_pack.h"
+#include "hd/rom_patch.h"
 #include "libretro/libretro.h"
 #include "libretro/libretro_vulkan.h"
 #include "render/vulkan_presenter.h"
@@ -51,18 +55,18 @@ nespire::Cartridge cartridge;
 nespire::Console console;
 bool loaded = false;
 std::vector<uint32_t> frame(kWidth * kHeight, 0);
-// Colour index -> pixel, for each output: RGBA bytes for Vulkan,
+// Color index -> pixel, for each output: RGBA bytes for Vulkan,
 // XRGB8888 for the software path.
 uint32_t rgba_lut[64];
 uint32_t xrgb_lut[64];
-uint32_t vt_rgba_lut[4096];   // VT03 12-bit colours (framebuffer bit 15)
+uint32_t vt_rgba_lut[4096];   // VT03 12-bit colors (framebuffer bit 15)
 uint32_t vt_xrgb_lut[4096];
 // 9-bit pixel value -> RGBA, for the GPU compose pass. Emphasis isn't
 // applied yet, as on the CPU paths.
 uint32_t gpu_lut[512];
 
 // Console model (core option): Nintendo's, or a NES-on-a-chip famiclone,
-// which swaps two pulse duty settings and draws with its own colours, from
+// which swaps two pulse duty settings and draws with its own colors, from
 // <system>/NESpire/noac.pal (or NESPIRE_NOAC_PALETTE).
 nespire::ConsoleModel want_model = nespire::ConsoleModel::Nes;
 nespire::ConsoleModel applied_model = nespire::ConsoleModel::Nes;
@@ -85,7 +89,9 @@ constexpr int kAutoHdScale = 2;
 constexpr int kAutoHdScale = 0;
 #endif
 int hd_max_scale = kAutoHdScale;
-bool hd_loaded = false;
+bool hd_loaded = false;   // the pack's art is drawn (it has some, and Vulkan)
+bool hd_audio_on = false; // the pack's music and effects are on the bus
+nespire::HdAudio hd_audio;
 // With a pack loaded, L shows the original art and R the pack's (player 1).
 // The output stays at the pack's scale either way.
 bool show_hd = true;
@@ -146,7 +152,7 @@ bool request_vulkan() {
     return environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw_render);
 }
 
-// Fills the 64-colour tables (and the GPU's) from `pal`.
+// Fills the 64-color tables (and the GPU's) from `pal`.
 void build_nes_luts(const std::array<nespire::Rgb, 64>& pal) {
     for (int i = 0; i < 64; ++i) {
         const nespire::Rgb c = pal[i];
@@ -262,7 +268,7 @@ void present_frame() {
     const uint32_t* lut = vulkan ? rgba_lut : xrgb_lut;
     const uint32_t* vt_lut = vulkan ? vt_rgba_lut : vt_xrgb_lut;
     for (size_t i = 0; i < frame.size(); ++i)
-        frame[i] = (fb[i] & nespire::Ppu::kVtColour) ? vt_lut[fb[i] & 0xFFF] : lut[fb[i] & 0x3F];
+        frame[i] = (fb[i] & nespire::Ppu::kVtColor) ? vt_lut[fb[i] & 0xFFF] : lut[fb[i] & 0x3F];
     if (vulkan) {
         presenter.present(frame.data());
         video_cb(RETRO_HW_FRAME_BUFFER_VALID, presenter.width(), presenter.height(), 0);
@@ -321,7 +327,7 @@ bool load_noac_palette(std::array<nespire::Rgb, 64>& pal) {
     }
     std::ifstream in(path, std::ios::binary);
     if (!in) {
-        log(RETRO_LOG_WARN, "NES-on-a-Chip palette %s not found; using the NES colours", path.c_str());
+        log(RETRO_LOG_WARN, "NES-on-a-Chip palette %s not found; using the NES colors", path.c_str());
         return false;
     }
     const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -335,7 +341,7 @@ bool load_noac_palette(std::array<nespire::Rgb, 64>& pal) {
 }
 
 // Puts the chosen console model into effect: the APU's duty cycles and the
-// colours every output path draws with. Does nothing if it hasn't changed.
+// colors every output path draws with. Does nothing if it hasn't changed.
 void apply_model() {
     if (model_applied && want_model == applied_model) return;
     console.set_model(want_model);
@@ -373,23 +379,51 @@ void load_effects(const char* rom_path) {
     log(RETRO_LOG_INFO, "effect manifest %s: drop shadows %s", path.c_str(), effects_loaded ? "on" : "off");
 }
 
-// Finds and loads the game's HD pack, if HD packs are on and there is one.
+// Where the game's HD pack would be: NESPIRE_HD_PACK, or
+// <system>/HdPacks/<ROM name>; "" if the frontend names no ROM.
+std::string hd_pack_path(const char* rom_path) {
+    if (const char* env = std::getenv("NESPIRE_HD_PACK")) return env;
+    const std::string path = game_file(rom_path, "HdPacks", "");
+    if (path.empty()) log(RETRO_LOG_DEBUG, "no HD pack: the frontend gave no ROM name");
+    return path;
+}
+
+// The ROM as the game's HD pack wants it: patched if the pack has an IPS
+// patch for it (src/hd/rom_patch.h), as is otherwise.
+std::vector<uint8_t> patched_rom(const retro_game_info* game) {
+    const auto* data = static_cast<const uint8_t*>(game->data);
+    std::vector<uint8_t> rom(data, data + game->size);
+    if (!want_hd) return rom;
+    const std::string pack = hd_pack_path(game->path);
+    if (pack.empty()) return rom;
+    std::string note;
+    const std::string patch = nespire::find_pack_patch(pack, nespire::sha1_hex(rom.data(), rom.size()), note);
+    if (!note.empty()) log(RETRO_LOG_WARN, "HD pack patch not applied: %s", note.c_str());
+    if (patch.empty()) return rom;
+    std::ifstream in(patch, std::ios::binary);
+    std::vector<uint8_t> ips;
+    std::string error = in ? "" : "cannot open it";
+    if (in) ips.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    if (error.empty() && nespire::apply_ips(rom, ips, error)) {
+        log(RETRO_LOG_INFO, "HD pack patch %s applied", patch.c_str());
+    } else {
+        log(RETRO_LOG_WARN, "HD pack patch %s not applied: %s", patch.c_str(), error.c_str());
+    }
+    return rom;
+}
+
+// Finds and loads the game's HD pack, if HD packs are on and there is one:
+// its art with Vulkan, its audio either way. After console.load().
 void load_hd_pack(const char* rom_path) {
     hd_loaded = false;
+    hd_audio_on = false;
+    console.set_bus_device(nullptr);
     hd_pack = nespire::HdPack{};
-    if (!want_hd || !use_vulkan) return;
-    std::string path;
-    if (const char* env = std::getenv("NESPIRE_HD_PACK")) {
-        path = env;
-    } else {
-        path = game_file(rom_path, "HdPacks", "");
-        if (path.empty()) {
-            log(RETRO_LOG_DEBUG, "no HD pack: the frontend gave no ROM name");
-            return;
-        }
-    }
+    if (!want_hd) return;
+    const std::string path = hd_pack_path(rom_path);
+    if (path.empty()) return;
     std::string error;
-    if (!hd_pack.load(path, error, hd_max_scale)) {
+    if (!hd_pack.load(path, error, hd_max_scale, !use_vulkan)) {
         // No pack is the normal case; only say why when one was named.
         if (std::getenv("NESPIRE_HD_PACK")) log(RETRO_LOG_WARN, "HD pack not loaded: %s", error.c_str());
         else log(RETRO_LOG_DEBUG, "no HD pack at %s (%s)", path.c_str(), error.c_str());
@@ -403,7 +437,16 @@ void load_hd_pack(const char* rom_path) {
         hd_pack.folder().c_str(), hd_pack.scale(), hd_pack.native_scale(), st.tiles, st.conditional, hd_pack.atlas_tiles(), st.conditions,
         st.backgrounds, st.skipped, st.bad_lines, st.unknown_conditions);
     for (const std::string& name : st.missing_images) log(RETRO_LOG_WARN, "HD pack: cannot read %s", name.c_str());
-    hd_loaded = true;
+    if (hd_pack.has_audio()) {
+        log(RETRO_LOG_INFO, "HD pack audio: %d music tracks, %d sound effects, registers at %s%s", st.bgm, st.sfx,
+            hd_pack.alternate_registers() ? "$3002-$3062 (write), $4018-$4019 (read)" : "$4100-$4106",
+            use_vulkan ? "" : " (no Vulkan: audio only)");
+        hd_audio.init(hd_pack);
+        console.set_bus_device(&hd_audio);
+        hd_audio_on = true;
+    }
+    for (const std::string& name : st.missing_audio) log(RETRO_LOG_WARN, "HD pack: cannot find %s", name.c_str());
+    hd_loaded = use_vulkan && hd_pack.has_graphics();
 }
 
 // Turbo (X for A, Y for B) presses for kTurboOn frames of every kTurboPeriod.
@@ -508,9 +551,10 @@ RETRO_API void retro_reset(void) {
 RETRO_API bool retro_load_game(const retro_game_info* game) {
     if (!game || !game->data) return false;
 
+    read_options();
+    const std::vector<uint8_t> rom = patched_rom(game);
     std::string error;
-    if (!nespire::load_cartridge(static_cast<const uint8_t*>(game->data), game->size, cartridge,
-                                 error)) {
+    if (!nespire::load_cartridge(rom.data(), rom.size(), cartridge, error)) {
         log(RETRO_LOG_ERROR, "cannot load ROM: %s", error.c_str());
         return false;
     }
@@ -533,7 +577,6 @@ RETRO_API bool retro_load_game(const retro_game_info* game) {
     }
     use_vulkan = request_vulkan();
     if (!use_vulkan) log(RETRO_LOG_WARN, "no Vulkan context; using the software fallback");
-    read_options();
     model_applied = false;   // set the model and palette for this game
     apply_model();
     check_reported = check_logged = 0;
@@ -566,6 +609,9 @@ RETRO_API void retro_unload_game(void) {
     if (gpu_check && presenter.check_stats().frames) report_check();
     loaded = false;
     hd_loaded = false;
+    hd_audio_on = false;
+    console.set_bus_device(nullptr);
+    hd_audio.clear();
     hd_pack = nespire::HdPack{};
     effects_loaded = false;
     effects = nespire::EffectManifest{};
@@ -596,6 +642,8 @@ RETRO_API void retro_run(void) {
     audio_stereo.resize(audio_mono.size() * 2);
     for (size_t i = 0; i < audio_mono.size(); ++i)
         audio_stereo[2 * i] = audio_stereo[2 * i + 1] = audio_mono[i];
+    // Always called, even with no samples, so HD audio keeps emulated time.
+    if (hd_audio_on) hd_audio.mix(audio_stereo.data(), audio_mono.size());
     if (audio_batch_cb && !audio_mono.empty())
         audio_batch_cb(audio_stereo.data(), audio_mono.size());
 }

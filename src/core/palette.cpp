@@ -12,7 +12,7 @@ constexpr double kLow[4] = {0.350, 0.518, 0.962, 1.550};
 constexpr double kHigh[4] = {1.094, 1.506, 1.962, 1.962};
 constexpr double kBlack = 0.518;
 constexpr double kWhite = 1.962;
-// Rotates decoded hues so colour $x6 lands on red, as a TV's tint control
+// Rotates decoded hues so color $x6 lands on red, as a TV's tint control
 // would.
 constexpr double kHuePhase = 4.0;
 
@@ -69,7 +69,7 @@ std::array<Rgb, 4096> build_vt03() {
         int chroma = (c >> 8) & 0xF;
         double phase_offset = -11.0;
         if (luma < (chroma + 1) >> 1 || luma > 15 - (chroma >> 1)) {
-            // Colours outside the range the data sheet allows wrap around
+            // Colors outside the range the data sheet allows wrap around
             // (seen on hardware, matched to EmuVT).
             static constexpr int kAltPhase[16] = {13, 7, 8, 9, 10, 11, 12, 1, 2, 3, 4, 5, 6, 0, 14, 15};
             static constexpr double kAltOffset[16] = {-5, -5, -5, -5, -5, -5, -5, -5,
@@ -83,7 +83,7 @@ std::array<Rgb, 4096> build_vt03() {
         const double f_chroma = chroma / 18.975;
         const double angle = ((phase - 2) * 30.0 + phase_offset) * pi / 180.0;
         double y = f_luma, sat = f_chroma;
-        if (phase == 0 || phase > 12) sat = 0.0;   // greys
+        if (phase == 0 || phase > 12) sat = 0.0;   // grays
         if (phase == 0) y += f_chroma;              // top of the waveform
         if (phase == 13) y -= f_chroma;             // bottom of the waveform
         if (phase >= 14) y = 0.0;                   // always black

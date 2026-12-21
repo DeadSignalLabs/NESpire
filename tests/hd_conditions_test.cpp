@@ -47,7 +47,7 @@ std::string write_pack(const std::string& name, int version, const std::string& 
     return dir.string();
 }
 
-// A log with palette RAM all colour 0, so background tiles have palette
+// A log with palette RAM all color 0, so background tiles have palette
 // 00000000 and sprites FF000000.
 struct Log {
     FrameLog log;

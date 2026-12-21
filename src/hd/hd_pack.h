@@ -17,8 +17,8 @@
 // draw for CHR tile 4D2 (the tile's number in CHR ROM, hex from version 104
 // and decimal before; or 32 hex digits of its 16 bytes, for CHR RAM games)
 // drawn with palette 0F 16 1A 30, when every condition in [] holds. The
-// palette is the four colours the tile can show, colour 0 first: for
-// background tiles colour 0 is the backdrop, for sprites it is written FF.
+// palette is the four colors the tile can show, color 0 first: for
+// background tiles color 0 is the backdrop, for sprites it is written FF.
 // Then brightness (1 = as drawn) and whether this is the tile's default art,
 // used for any palette when the tile has no line for its own.
 //
@@ -43,13 +43,26 @@
 // <background> lines draw a whole image behind or between the layers
 // (priority 0-39: 0-9 behind everything, 10-19 behind the background tiles,
 // 20-29 behind front sprites, 30-39 in front): per priority, the first
-// whose conditions hold this frame, higher priorities drawn on top. Sound
-// tags and <options> are skipped.
+// whose conditions hold this frame, higher priorities drawn on top.
+//
+// Sound, played by HdAudio (hd/hd_audio.h):
+//
+//   <bgm>0,3,music/stage1.ogg,88200
+//   <sfx>0,7,sfx/coin.ogg
+//
+// album, track (decimal, 0-255), an Ogg Vorbis file relative to the pack,
+// and for music an optional loop point in sample frames (0 or past the end:
+// the start). A later line for the same album and track replaces the
+// earlier one; a file that isn't there drops its line, as Mesen does. From
+// version 109 more fields than these make a bad line; before that the
+// extra ones are ignored, as in Mesen2. <options>alternateRegisterRange moves the sound
+// registers (HdAudio). Other <options> are skipped.
 #pragma once
 
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -64,8 +77,9 @@ public:
     // sets `error` if nothing usable is there. With `max_scale`, a pack made
     // for a larger scale is drawn at the largest scale that divides its own
     // and is at most `max_scale`, its art averaged down at load time (for
-    // weaker GPUs: 4x costs about four times 2x).
-    bool load(const std::string& path, std::string& error, int max_scale = 0);
+    // weaker GPUs: 4x costs about four times 2x). With `audio_only`, only
+    // the sound lines are read (no images): for frontends without Vulkan.
+    bool load(const std::string& path, std::string& error, int max_scale = 0, bool audio_only = false);
 
     int scale() const { return scale_; }
     int native_scale() const { return native_scale_ ? native_scale_ : scale_; }
@@ -89,6 +103,8 @@ public:
     static constexpr uint32_t kBgWords = 10;
     static constexpr uint32_t kMaxTexture = 4096;   // Vulkan's guaranteed minimum
     const std::vector<uint32_t>& gpu_words() const { return gpu_; }
+    // Any <tile> or <background> lines (an audio-only pack has none).
+    bool has_graphics() const { return !entries_.empty() || !backgrounds_.empty(); }
     uint32_t entry_count() const { return uint32_t(entries_.size()); }
     uint32_t atlas_tiles() const { return atlas_tiles_; }
     uint32_t bg_table_at() const { return bg_table_at_; }
@@ -106,13 +122,25 @@ public:
         int conditions = 0;       // <condition> lines
         int backgrounds = 0;
         int images = 0;
-        int skipped = 0;          // tags not supported (sound, options, ...)
+        int bgm = 0, sfx = 0;     // sound lines used
+        int skipped = 0;          // tags not supported (options, ...)
         int bad_lines = 0;
         int unknown_conditions = 0;   // names used but never defined (ignored, as Mesen does)
         std::vector<std::string> missing_images;   // listed but unreadable: their lines are skipped
+        std::vector<std::string> missing_audio;    // the same for <bgm> and <sfx> files
     };
     const Stats& stats() const { return stats_; }
     const std::string& folder() const { return folder_; }
+
+    struct AudioTrack {
+        std::string path;     // the folder's path joined with the line's
+        uint32_t loop = 0;    // <bgm>: sample frame to loop back to
+    };
+    // Keyed by album * 256 + track.
+    const std::map<uint16_t, AudioTrack>& bgm() const { return bgm_; }
+    const std::map<uint16_t, AudioTrack>& sfx() const { return sfx_; }
+    bool has_audio() const { return !bgm_.empty() || !sfx_.empty(); }
+    bool alternate_registers() const { return alternate_registers_; }
 
 private:
     friend class HdMatcher;
@@ -168,6 +196,8 @@ private:
     std::vector<Entry> entries_;
     std::vector<Background> backgrounds_;
     std::unordered_map<std::pair<uint64_t, uint32_t>, Bucket, KeyHash> buckets_;
+    std::map<uint16_t, AudioTrack> bgm_, sfx_;
+    bool alternate_registers_ = false;
     Stats stats_;
 };
 

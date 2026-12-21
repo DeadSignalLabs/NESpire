@@ -73,7 +73,7 @@ struct Gpu {
 
     // `scale` and `hd` as for GpuCompose::init. `lut` (512 RGBA words) is
     // what pixel values become; null gives the identity, R = value bits
-    // 0-7 and G = bit 8, so a readback compares values, not colours.
+    // 0-7 and G = bit 8, so a readback compares values, not colors.
     bool init(const char* want, uint32_t scale = 1, const HdPack* hd = nullptr,
               const uint32_t* lut = nullptr, bool effects = false) {
         width = FrameLog::kWidth * scale;
